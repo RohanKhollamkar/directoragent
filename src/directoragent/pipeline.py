@@ -117,16 +117,30 @@ async def run(
         scorer = MockDriftScorer()
     else:
         # Imported lazily so mock mode never drags in torch/open_clip.
-        from directoragent.clients.higgsfield import HiggsfieldClient
-        from directoragent.drift.clip_scorer import ClipDriftScorer
+        if settings.vision_provider == "nvidia":
+            from directoragent.vision_providers_nvidia import (
+                NvidiaVisionProvider,
+                NvidiaPlanProvider,
+            )
+            vision_provider = NvidiaVisionProvider()
+            plan_provider = NvidiaPlanProvider()
+        else:
+            shared = make_provider(settings.vision_provider, settings.vision_model)
+            vision_provider = plan_provider = shared
 
-        shared = make_provider(settings.vision_provider, settings.vision_model)
-        vision_provider = plan_provider = shared
-        hf = HiggsfieldClient(
-            settings.higgsfield_api_key,
-            call_tool=_build_higgsfield_transport(settings),
-        )
-        scorer = ClipDriftScorer()
+        if plan_only:
+            # Plan review only needs preflight_cost (static estimate) — no
+            # Higgsfield transport or drift scorer required.
+            hf = MockHiggsfieldClient()
+            scorer = MockDriftScorer()
+        else:
+            from directoragent.clients.higgsfield import HiggsfieldClient
+            from directoragent.drift.clip_scorer import ClipDriftScorer
+            hf = HiggsfieldClient(
+                settings.higgsfield_api_key,
+                call_tool=_build_higgsfield_transport(settings),
+            )
+            scorer = ClipDriftScorer()
 
     vision = VisionExtractor(vision_provider)
 

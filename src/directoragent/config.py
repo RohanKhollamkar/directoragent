@@ -23,7 +23,7 @@ class Settings(BaseSettings):
     )
 
     # Vision phase
-    vision_provider: Literal["openai", "anthropic", "gemini", "mock"] = "anthropic"
+    vision_provider: Literal["openai", "anthropic", "gemini", "nvidia", "mock"] = "anthropic"
     vision_model: str | None = None  # blank -> provider default (see make_provider)
 
     # Higgsfield client.
