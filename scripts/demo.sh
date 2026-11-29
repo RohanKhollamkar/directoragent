@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Mock-mode demo: a full run, then the --review gate -> resume -> idempotent resume.
+# Mock-mode demo: a full run, then the plan-review gate -> resume -> idempotent resume.
 # Zero credentials, zero cost. Fresh run ids each invocation (timestamped).
+# Note: `da run` stops at planning by default; use --execute to run end-to-end.
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
@@ -14,11 +15,11 @@ GATE_ID="demo-gate-${TS}"
 
 da() { "$PY" -m directoragent.cli "$@"; }
 
-echo "== A.4  full mock run (run_id=${RUN_ID})"
-da run "$PHOTO" "$SCENE" --mock --run-id "$RUN_ID"
+echo "== A.4  full mock run (--execute skips plan review, run_id=${RUN_ID})"
+da run "$PHOTO" "$SCENE" --mock --execute --run-id "$RUN_ID"
 
-echo "== B.1  plan only, --review gate (run_id=${GATE_ID})"
-da run "$PHOTO" "$SCENE" --mock --review --run-id "$GATE_ID"
+echo "== B.1  plan-only gate — default behaviour (run_id=${GATE_ID})"
+da run "$PHOTO" "$SCENE" --mock --run-id "$GATE_ID"
 
 echo "== B.2  status after review (expect planning, all pending)"
 da status "$GATE_ID"

@@ -62,7 +62,7 @@ src/directoragent/
     executor.py           ← STEP 7  ← NEXT (fan-out, submit, poll, drift, quality-retry)
     assembler.py          ← STEP 8  (RunState -> Storyboard)
   pipeline.py             ← STEP 9  (wires phases, owns cost ceiling, injects mocks)
-  cli.py                  ← STEP 10 (typer: run / resume / status / list; --arc, --review)
+  cli.py                  ← STEP 10 (typer: run / resume / status / list; --arc, --execute)
 tests/                    ← STEP 11
 ```
 Always ask: what step am I on? Do not skip ahead.
@@ -265,6 +265,18 @@ PENDING / none  → start quality-retry loop from attempt 1
 
 ---
 
+## Plan-review default (`da run`)
+`da run` **always stops after the planning phase** by default: it persists the
+plan as `RunStatus.PLANNING`, prints every shot's prompt / model / cost, then
+exits. The user reviews, then runs `da resume <run_id>` to execute.
+
+Pass `--execute` to skip confirmation and run end-to-end in one command.
+CI and scripts that run non-interactively must pass `--execute`.
+The old `--review` flag is a silent backward-compatible no-op (review is the
+default now). `plan_only = not execute` in cli.py.
+
+---
+
 ## Mock mode (`--mock` flag)
 Sets `settings.mock_mode = True`. Swaps in:
 - MockVisionProvider (vision_providers.py — already written)
@@ -307,7 +319,7 @@ RETRYABLE = {FAILED_DRIFT, FAILED_ERROR}
 IN_FLIGHT = {RUNNING, SCORING}
 
 # RunStatus
-PLANNING (plan persisted, not executed — used by --review) | EXECUTING | COMPLETE | ABORTED
+PLANNING (plan persisted, not executed — default after `da run`; `da resume` executes) | EXECUTING | COMPLETE | ABORTED
 ```
 
 ---

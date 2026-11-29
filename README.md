@@ -13,14 +13,18 @@ attempt, retry, score, and credit is an immutable row in SQLite).
 ```bash
 pip install -e ".[dev]"
 da run assets/test.png "a lone figure on a neon street" --mock
+# → prints the shot plan and stops (review is the default)
+da resume <run_id> --mock
+# → executes the plan: fan-out, drift scoring, quality-retry, assembly
 da status <run_id>   # per-shot status, drift scores, cost
 da list              # all runs
 ```
 
-That is the **full pipeline** — vision, planning, parallel fan-out, drift
-scoring, quality-retry, assembly — with **no API keys, no cost, in under 10
-seconds**. CI runs exactly this. Mock and real mode share every line of phase
-code; only the injected clients differ.
+`da run` **always pauses after planning** so you can review prompts, models,
+and projected cost before any credits are spent.  Pass `--execute` to skip the
+confirmation step and run end-to-end in one command. CI uses `--execute`.
+Mock and real mode share every line of phase code; only the injected clients
+differ.
 
 ## Try the full demo
 
@@ -32,8 +36,8 @@ One mock-mode script (no credentials, no cost) walks every path in order:
 
 | Step | What it shows |
 |---|---|
-| A.4 | A full 16-shot run: shot grid, first-try yield, total cost |
-| B.1–B.2 | `--review` prints the plan and projected cost, then stops: run is `planning`, every shot `pending`, $0 spent |
+| A.4 | A full 16-shot run via `--execute` (skips plan review): shot grid, first-try yield, total cost |
+| B.1–B.2 | Default plan-only: plan printed, run is `planning`, every shot `pending`, $0 spent |
 | B.3–B.4 | `da resume` executes the reviewed plan: run is `complete` |
 | B.5 | A second `resume` resubmits nothing: same job ids, same cost |
 | C.1 | The quality-retry path, via `scripts/retry_demo.py` |
@@ -61,11 +65,13 @@ run total_cost: 2.00
 
 ## Plan review before spend
 
-`--review` plans, persists the run as `PLANNING`, prints every shot's prompt /
-model / cost, and stops. `da resume <run_id>` executes it later:
+`da run` **always stops after planning** by default — it persists the run as
+`PLANNING`, prints every shot's prompt / model / cost, and waits.  Pass
+`--execute` to skip confirmation and execute in one step.  `da resume <run_id>`
+executes a planned run:
 
 ```
-$ da run assets/test.png "a lone figure on a neon street" --mock --review --run-id demo-review
+$ da run assets/test.png "a lone figure on a neon street" --mock --run-id demo-review
 run_id: demo-review
 === PLAN  run_id=demo-review ===
 arc: dramatic
@@ -76,7 +82,9 @@ shot_01  beat=establish  render_class=wide_environment  model=veo_3_1  dur=8s  c
   prompt: Wide establishing shot of a rain-slicked neon street at night; ...
 ...
 projected total cost: $8.08
-plan persisted. run `da resume demo-review` to execute.
+
+Plan ready — review the shots above, then run:
+  da resume demo-review --mock
 
 $ da resume demo-review --mock
 ...

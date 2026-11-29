@@ -76,13 +76,15 @@ def run(
     arc: Optional[str] = typer.Option(
         None, "--arc", help="dramatic | observational | reveal | mood-piece (6-shot runs only)"
     ),
-    review: bool = typer.Option(
-        False, "--review", help="Plan only; print the plan and stop before spend."
+    execute: bool = typer.Option(
+        False, "--execute",
+        help="Skip plan review and execute immediately (default: stop after planning for review)."
     ),
+    review: bool = typer.Option(False, "--review", hidden=True),  # backward-compat no-op
     run_id: Optional[str] = typer.Option(None, "--run-id", help="Reuse/resume this id."),
     shots: Optional[int] = typer.Option(
         None, "--shots",
-        help="Number of shots to plan (default 6; != 6 uses free-form arc, skips --arc)."
+        help="Number of shots to plan (default 16; != 6 uses free-form beats, skips --arc)."
     ),
     aspect_ratio: Optional[str] = typer.Option(
         None, "--aspect-ratio",
@@ -107,17 +109,20 @@ def run(
     rid = run_id or uuid.uuid4().hex
     typer.echo(f"run_id: {rid}")  # printed immediately so it's recoverable
 
+    plan_only = not execute  # review is the default; --execute skips it
     try:
         asyncio.run(
-            pipeline.run(photo, description, rid, settings, arc_name=arc, plan_only=review)
+            pipeline.run(photo, description, rid, settings, arc_name=arc, plan_only=plan_only)
         )
     except CostCeilingError as e:
         typer.echo(f"ERROR: {e}", err=True)
         raise typer.Exit(code=1)
 
-    if review:
+    if plan_only:
+        mock_flag = " --mock" if mock else ""
         typer.echo(
-            f"\nPlan ready — review above, then run `da resume {rid}` to execute."
+            f"\nPlan ready — review the shots above, then run:\n"
+            f"  da resume {rid}{mock_flag}"
         )
 
 
