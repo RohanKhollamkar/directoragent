@@ -1,6 +1,6 @@
 # DirectorAgent
 
-One photo + one scene description → a six-shot cinematic storyboard, generated
+One photo + one scene description → an N-shot cinematic storyboard (default 16), generated
 via Higgsfield. DirectorAgent runs a deterministic five-phase DAG — **Vision →
 Planner → Executor + Drift → Assembler** — where an LLM proposes *what* each
 shot is (style, prompt, narrative beat) but never *how* it is rendered: model
@@ -32,7 +32,7 @@ One mock-mode script (no credentials, no cost) walks every path in order:
 
 | Step | What it shows |
 |---|---|
-| A.4 | A full six-shot run: shot grid, first-try yield, total cost |
+| A.4 | A full 16-shot run: shot grid, first-try yield, total cost |
 | B.1–B.2 | `--review` prints the plan and projected cost, then stops: run is `planning`, every shot `pending`, $0 spent |
 | B.3–B.4 | `da resume` executes the reviewed plan: run is `complete` |
 | B.5 | A second `resume` resubmits nothing: same job ids, same cost |
@@ -83,13 +83,19 @@ $ da resume demo-review --mock
 first-try yield: 100% | mean drift: 0.820 | total cost: $8.08 | failures: none
 ```
 
-## Arcs
+## Shot count and arcs
 
-Four named six-beat arcs shape the storyboard: **`dramatic`**,
-**`observational`**, **`reveal`**, **`mood-piece`**. Pick one with
-`--arc <name>`; when unset, the planner chooses one and announces its choice.
-Each beat carries a *soft* `render_lean` the planner may override — with the
-deviation explained in the shot's `model_reason`.
+By default DirectorAgent plans **16 shots** using free-form N-beat planning
+(override: `--shots N` or `NUM_SHOTS` env var). For exactly 6 shots the
+planner instead selects a named arc: **`dramatic`**, **`observational`**,
+**`reveal`**, or **`mood-piece`**. Pick one explicitly with `--arc <name>`;
+when unset the planner chooses and announces its choice. `--arc` is silently
+ignored for `--shots != 6`.
+
+Each arc beat carries a *soft* `render_lean` the planner may override — with
+the deviation explained in the shot's `model_reason`. Free-form beats follow
+a cycling lean pattern (opening: WIDE_ENVIRONMENT → COMPLEX_MOTION / FACE /
+ABSTRACT_FLUID cycle → closing: WIDE_ENVIRONMENT).
 
 ## Model routing (deterministic)
 
@@ -190,6 +196,8 @@ Mock mode never imports torch.
 | `HIGGSFIELD_API_KEY` | Legacy/dead — auth is the OAuth connector in agent mode, `KEY_ID:KEY_SECRET` in REST mode |
 | `MOCK_MODE` | `true` = full offline pipeline (same as `--mock`) |
 | `MAX_COST_USD` | Budget ceiling checked before fan-out (credits in real mode; the name is a known misnomer) |
+| `NUM_SHOTS` | Shots per plan (default `16`); `6` enables named-arc selection, any other value uses free-form beats |
+| `ASPECT_RATIO` | Output aspect ratio (default `16:9`); use `9:16` for vertical Reels/Shorts |
 | `STATE_DB_PATH` | SQLite state DB path (default `.directoragent/state.db`) |
 | `LOG_LEVEL` | Python log level (default `INFO`) |
 

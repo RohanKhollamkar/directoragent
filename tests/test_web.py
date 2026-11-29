@@ -15,6 +15,8 @@ def _client(monkeypatch, tmp_path) -> TestClient:
     monkeypatch.chdir(tmp_path)
     monkeypatch.delenv("HIGGSFIELD_KEY_ID", raising=False)
     monkeypatch.delenv("HIGGSFIELD_KEY_SECRET", raising=False)
+    # 16 shots * ~$1.34/shot ≈ $21 — raise the ceiling well above that.
+    monkeypatch.setenv("MAX_COST_USD", "1000")
     return TestClient(app)
 
 
@@ -33,7 +35,7 @@ def test_plan_with_just_a_description(monkeypatch, tmp_path):
         assert r.status_code == 200
         body = r.json()
         assert body["status"] == "planning"
-        assert len(body["shots"]) == 6
+        assert len(body["shots"]) == 16
         assert body["projected_total"] > 0
         for shot in body["shots"]:
             assert shot["render_class"] and shot["model"]
@@ -61,7 +63,7 @@ def test_plan_swagger_default_junk_treated_as_absent(monkeypatch, tmp_path):
     with _client(monkeypatch, tmp_path) as client:
         r = client.post("/plan", json=body)
         assert r.status_code == 200
-        assert len(r.json()["shots"]) == 6
+        assert len(r.json()["shots"]) == 16
 
 
 def test_plan_empty_string_optionals_treated_as_absent(monkeypatch, tmp_path):
@@ -69,7 +71,7 @@ def test_plan_empty_string_optionals_treated_as_absent(monkeypatch, tmp_path):
     with _client(monkeypatch, tmp_path) as client:
         r = client.post("/plan", json=body)
         assert r.status_code == 200
-        assert len(r.json()["shots"]) == 6
+        assert len(r.json()["shots"]) == 16
 
 
 def test_plan_valid_photo_url_still_passes_through(monkeypatch, tmp_path):
@@ -78,7 +80,7 @@ def test_plan_valid_photo_url_still_passes_through(monkeypatch, tmp_path):
     with _client(monkeypatch, tmp_path) as client:
         r = client.post("/plan", json=body)
         assert r.status_code == 200
-        assert len(r.json()["shots"]) == 6
+        assert len(r.json()["shots"]) == 16
 
 
 def test_plan_rejects_unknown_provider_with_400(monkeypatch, tmp_path):
@@ -129,7 +131,7 @@ def test_execute_returns_202_then_completes(monkeypatch, tmp_path):
                 break
             time.sleep(0.2)
         assert status is not None and status["status"] == "complete"
-        assert len(status["shots"]) == 6
+        assert len(status["shots"]) == 16
         for shot in status["shots"]:
             assert shot["latest_status"] == "passed"
             assert shot["result_url"]

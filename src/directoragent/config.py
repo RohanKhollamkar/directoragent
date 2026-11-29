@@ -49,7 +49,7 @@ class Settings(BaseSettings):
 
     # Shots per plan. 6 uses a named 6-beat arc from arcs.py; any other value
     # uses free-form N-beat planning (arc selection skipped).
-    num_shots: int = 6
+    num_shots: int = 16
 
     # Logging
     log_level: str = "INFO"

@@ -7,9 +7,9 @@ to revisit decisions marked LOCKED. Do not modify files marked IMMUTABLE.
 ---
 
 ## What this project is
-DirectorAgent: one photo + scene description → 6-shot production storyboard
-via Higgsfield MCP. Five deterministic phases, parallel fan-out on Phase 3,
-CLIP drift detection on Phase 4.
+DirectorAgent: one photo + scene description → N-shot production storyboard
+(default 16) via Higgsfield MCP. Five deterministic phases, parallel fan-out
+on Phase 3, CLIP drift detection on Phase 4.
 
 ---
 
@@ -230,8 +230,8 @@ The planner clamps each shot's `duration_s` to its routed model's allowed set
 AFTER route() assigns the model (the clamp needs the model, so it cannot happen
 in the LLM output). Log original vs clamped when they differ. There is NO hard
 total-duration bound — the old [60,180] gate is removed (model caps can make it
-unsatisfiable; e.g. six Veo shots max at 48s). Plan validation = exactly 6
-shots + valid render_classes only.
+unsatisfiable; e.g. six Veo shots max at 48s). Plan validation = exactly
+num_shots shots (default 16) + valid render_classes only.
 
 ## Cost units (P12)
 Higgsfield bills in CREDITS, and generate_video supports `get_cost: true` as a
@@ -323,6 +323,8 @@ HIGGSFIELD_KEY_ID=             # REST transport: auth is `Authorization: Key KEY
 HIGGSFIELD_KEY_SECRET=         # REST is selected in real mode only when BOTH are set
 HIGGSFIELD_BASE_URL=https://platform.higgsfield.ai   # the default; omit unless overriding
 MAX_COST_USD=10.0
+NUM_SHOTS=16                   # shots per plan; 6 uses a named arc, any other → free-form N-beat
+ASPECT_RATIO=16:9              # 9:16 for vertical Reels/Shorts; also --aspect-ratio on CLI
 LOG_LEVEL=INFO
 ```
 `HIGGSFIELD_API_KEY` is legacy and unused. config.py still reads it

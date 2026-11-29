@@ -83,13 +83,13 @@ those hashes in the same commit, which makes any modification visible in review.
 |---|---|---|
 | `phases/arcs.py` | Arc library (4 arcs × 6 beats with soft render_leans); non-frozen data | Built (P6) |
 | `phases/motion.py` | Provisional motion-preset vocabulary; non-frozen; TODO(P12) | Built (P6) |
-| `phases/mock_plan_provider.py` | Canned 6-shot plan for mock-mode planning | Built (P6) |
-| `phases/planner.py` | SceneModel + photo ─► 6 × Shot; arc selection + guard + deterministic routing | Built (P6) |
+| `phases/mock_plan_provider.py` | Canned plan for mock-mode planning; cycles 6 canned shots to fill N slots (default 16) | Built (P6) |
+| `phases/planner.py` | SceneModel + photo ─► N × Shot (default 16); arc selection for 6-shot runs, free-form beats otherwise; guard + deterministic routing | Built (P6) |
 | `phases/executor.py` | Fan-out, submit/poll, drift scoring, quality-retry, resume | Built (P7) |
 | `phases/assembler.py` | RunState ─► Storyboard; metrics; shot grid; storyboard.json | Built (P8) |
 | `pipeline.py` | Wires the five phases; owns the cost ceiling; selects mock vs real impls; resume-based plan-review | Built (P9) |
 | `phases/model_limits.py` | Real per-model duration constraints + clamp_duration(); non-frozen, tracks the catalog | Built (P12.1b) |
-| `cli.py` | Typer app: run / resume / status / list; --arc, --review; prints run_id | Built (P10) |
+| `cli.py` | Typer app: run / resume / status / list; --arc, --shots, --aspect-ratio, --review; prints run_id | Built (P10) |
 | `config.py` | pydantic-settings Settings; constructed once at the CLI boundary | Built (P1) |
 
 ### Layer D — Verification
@@ -304,7 +304,13 @@ shot's `model_reason`**. This keeps every off-lean routing choice auditable and
 preserves the deterministic-routing story — lean is the default, deviation is
 allowed, deviation is always justified.
 
-**Default-arc selection flow (when the user names no arc):**
+**Arc selection is active only when `num_shots == 6` (the arc length).** For
+any other shot count the planner uses free-form N-beat planning via
+`make_free_beats(n)`: opening beat (WIDE_ENVIRONMENT) → middle beats cycling
+COMPLEX_MOTION / FACE / ABSTRACT_FLUID → closing beat (WIDE_ENVIRONMENT). No
+arc-selection LLM call is made; `--arc` is ignored.
+
+**Default-arc selection flow (6-shot runs, when the user names no arc):**
 1. User named an arc → use it.
 2. Else → the planner reads scene + description, selects the best-fitting arc
    from the library, and records a one-line reason.
@@ -466,8 +472,8 @@ between design assumptions and reality, each resolved by decision:
    carries `MODEL_DURATIONS` + `clamp_duration()`; the planner clamps each
    shot's duration **after** `route()` assigns the model (the clamp needs the
    model); the total-duration hard bound is **removed** — validation is now
-   "exactly 6 shots + valid render_classes"; the planner prompt teaches
-   realistic per-model ranges so clamping is the exception.
+   "exactly num_shots shots (default 16) + valid render_classes"; the planner
+   prompt teaches realistic per-model ranges so clamping is the exception.
 4. **Billing is in credits, and `generate_video` supports `get_cost: true`** —
    a no-spend cost preflight. Resolved: a `preflight_cost(shot)` method is added
    to the HiggsfieldClient Protocol (P12.2 — foundation reopening, hash regen).
@@ -634,6 +640,7 @@ a false positive.
 | P13 | drift/clip_scorer.py (real CLIP — lazy torch, PyAV mid-point frame, pure-Python cosine, fail→0.0) | ✅ Done |
 | P13-live | Verify real CLIP scoring on an actual Higgsfield .mp4 (needs a real generated video) | ⬜ At deploy/real-run |
 | P14 | README + .env.example + TODO sweep + final gates | ✅ Done |
+| P15 | Variable shot count (num_shots, default 16, free-form N-beat planning via make_free_beats); aspect ratio (aspect_ratio, default 16:9); --shots and --aspect-ratio CLI flags; threaded through config → pipeline → HiggsfieldClient / planner / MockPlanProvider | ✅ Done |
 | P14.1 | Run-status lifecycle fix (PLANNING→EXECUTING→COMPLETE persisted; ABORTED unwired by design) | ✅ Done |
 | — | Milestone full-integrity sweep (separate session, whole-tree) | ✅ Done — 8 concerns found |
 | SWEEP-FIX-1 | C1,C3,C4,C5,C6 (plan-review contract, reconcile cost, budget race, status lifecycle, orphan rows) | ✅ Done |
@@ -780,6 +787,12 @@ demo: https://directoragent.onrender.com/docs.
   hashes. The executor/store/assembler are untouched.
 - **Add a state backend:** implement the StateStore protocol (e.g. asyncpg) and
   select it at the pipeline injection point. Phases are unaffected.
+- **Change shot count:** pass `--shots N` on the CLI or set `NUM_SHOTS=N`. For
+  N=6 the named-arc path runs; for any other N the free-form `make_free_beats(n)`
+  path runs (no arc selection, no additional LLM call). No foundation touch.
+- **Change aspect ratio:** pass `--aspect-ratio 9:16` on the CLI or set
+  `ASPECT_RATIO=9:16`. On resume, repeat the same flag so `HiggsfieldClient`
+  uses the matching ratio (aspect_ratio is not persisted with the run).
 - **Add an arc template:** add a named six-beat list (name/intent/render_lean
   per beat) to the arc library module. The planner consumes it as data; no
   prompt rewrite, no routing change, no foundation touch.
