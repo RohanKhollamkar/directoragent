@@ -1,10 +1,11 @@
 """Phase 2 — the planner (STEP 6).
 
-Turns a SceneModel + a free-text description into exactly six Shots along a
-chosen narrative arc. The LLM proposes per-shot creative fields (style,
-render_class, prompt, motion, duration); the planner DERIVES everything that
-carries cost or routing meaning — model, model_reason, min_drift_score —
-deterministically from routing.py. The LLM never sets those.
+Turns a SceneModel + a free-text description into N Shots along a chosen
+narrative arc (N=6, the default) or a free-form beat sequence (any N).
+The LLM proposes per-shot creative fields (style, render_class, prompt,
+motion, duration); the planner DERIVES everything that carries cost or
+routing meaning — model, model_reason, min_drift_score — deterministically
+from routing.py. The LLM never sets those.
 
 This is the ONLY module allowed to call route()/drift_threshold().
 """
@@ -14,7 +15,7 @@ import logging
 
 from pydantic import ValidationError
 
-from directoragent.phases.arcs import ARC_LIBRARY, DEFAULT_ARC, Beat, get_arc
+from directoragent.phases.arcs import ARC_LIBRARY, DEFAULT_ARC, Beat, get_arc, make_free_beats
 from directoragent.phases.model_limits import clamp_duration
 from directoragent.phases.motion import normalize_motion
 from directoragent.routing import drift_threshold, route
@@ -40,7 +41,8 @@ class PlanValidationError(ValueError):
 
 
 # --- Prompt building --------------------------------------------------------
-_PLAN_RULES = """\
+def _plan_rules(num_shots: int) -> str:
+    return f"""\
 RENDER_CLASS RUBRIC (propose one of FACE / COMPLEX_MOTION / ABSTRACT_FLUID / WIDE_ENVIRONMENT):
 - FACE = identity/expression-centric.
 - WIDE_ENVIRONMENT = scale/establishing.
@@ -63,10 +65,10 @@ GROUNDEDNESS CONTRACT:
 
 DURATION: each shot 4-15s; wide/establishing shots (Veo) are short: 4-8s. Propose realistic per-shot durations — they are snapped to each model's allowed set.
 
-OUTPUT: respond with ONLY this JSON (no prose, no markdown fences), exactly 6 shots:
-{
+OUTPUT: respond with ONLY this JSON (no prose, no markdown fences), exactly {num_shots} shots:
+{{
   "shots": [
-    {
+    {{
       "shot_name": "short label",
       "shot_style": "free cinematic descriptor",
       "render_class": "FACE | COMPLEX_MOTION | ABSTRACT_FLUID | WIDE_ENVIRONMENT",
@@ -76,9 +78,9 @@ OUTPUT: respond with ONLY this JSON (no prose, no markdown fences), exactly 6 sh
       "prompt": "the filmable prompt",
       "duration_s": 8,
       "quality": "draft | standard | high"
-    }
+    }}
   ]
-}
+}}
 """
 
 
@@ -117,14 +119,16 @@ def _build_arc_prompt(scene: SceneModel, description: str) -> str:
     )
 
 
-def _build_planning_prompt(scene: SceneModel, description: str, beats: list[Beat]) -> str:
+def _build_planning_prompt(
+    scene: SceneModel, description: str, beats: list[Beat], num_shots: int
+) -> str:
     return (
         "TASK: WRITE_PLAN\n"
-        "You are a director planning a 6-shot sequence from one source photo.\n\n"
+        f"You are a director planning a {num_shots}-shot sequence from one source photo.\n\n"
         f"SCENE MODEL:\n{_scene_block(scene)}\n\n"
         f"DESCRIPTION: {description}\n\n"
         f"ARC BEATS (soft leans; one shot per beat, in order):\n{_beats_block(beats)}\n\n"
-        f"{_PLAN_RULES}"
+        f"{_plan_rules(num_shots)}"
     )
 
 
@@ -242,11 +246,9 @@ def _build_shots(raw: str, scene: SceneModel, beats: list[Beat]) -> list[Shot]:
     return shots
 
 
-def _validate(shots: list[Shot]) -> None:
-    # No total-duration bound: per-model caps can make [60,180] unsatisfiable
-    # (e.g. six Veo shots max at 48s). Durations are clamped per model already.
-    if len(shots) != 6:
-        raise PlanValidationError(f"expected exactly 6 shots, got {len(shots)}")
+def _validate(shots: list[Shot], num_shots: int = 6) -> None:
+    if len(shots) != num_shots:
+        raise PlanValidationError(f"expected exactly {num_shots} shots, got {len(shots)}")
     for s in shots:
         if not isinstance(s.render_class, RenderClass):
             raise PlanValidationError(f"{s.shot_id}: invalid render_class")
@@ -289,24 +291,29 @@ async def plan(
     provider: VisionProvider,
     run_id: str,
     arc_name: str | None = None,
+    num_shots: int = 6,
 ) -> list[Shot]:
-    arc, reason = await _select_arc(scene, description, provider, arc_name)
-    log.info("run %s: arc=%s (%s)", run_id, arc, reason)  # P10 plan-review checkpoint
-    beats = get_arc(arc)
+    if num_shots == 6:
+        arc, reason = await _select_arc(scene, description, provider, arc_name)
+        log.info("run %s: arc=%s (%s)", run_id, arc, reason)
+        beats = get_arc(arc)
+    else:
+        beats = make_free_beats(num_shots)
+        log.info("run %s: free-form %d-shot plan (no arc)", run_id, num_shots)
 
     image_path = scene.source_photo_path
-    prompt = _build_planning_prompt(scene, description, beats)
+    prompt = _build_planning_prompt(scene, description, beats, num_shots)
 
     raw = await provider.complete(image_path, prompt)
     try:
         shots = _build_shots(raw, scene, beats)
-        _validate(shots)
+        _validate(shots, num_shots)
         return shots
     except _PARSE_ERRORS as err:
         raw2 = await provider.complete(image_path, prompt + _repair_suffix(raw, err))
         try:
             shots = _build_shots(raw2, scene, beats)
-            _validate(shots)
+            _validate(shots, num_shots)
             return shots
         except _PARSE_ERRORS as err2:
             raise PlanningError(

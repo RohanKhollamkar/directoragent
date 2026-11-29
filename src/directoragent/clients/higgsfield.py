@@ -58,9 +58,6 @@ _START_IMAGE_ROLE: dict[str, str] = {
     "veo3_1": "start_image",
 }
 
-# All four catalog models support 16:9 — a safe deterministic storyboard framing.
-_DEFAULT_ASPECT_RATIO = "16:9"
-
 # motion_preset -> prompt phrase. Motion is folded into the prompt; it is NEVER
 # a generate_video parameter (the API exposes no camera-motion enum).
 _MOTION_PHRASE: dict[str, str] = {
@@ -129,9 +126,10 @@ _RETRY = retry(
 
 
 class HiggsfieldClient:
-    def __init__(self, api_key: str, call_tool: ToolCaller | None = None):
+    def __init__(self, api_key: str, call_tool: ToolCaller | None = None, aspect_ratio: str = "16:9"):
         self._api_key = api_key
         self._call_tool = call_tool                  # MCP transport seam (async)
+        self._aspect_ratio = aspect_ratio            # e.g. "9:16" for vertical
         self._media_cache: dict[str, str] = {}       # source path -> media_id
 
     # --- MCP / network call boundary (the retried seam) ---------------------
@@ -168,7 +166,7 @@ class HiggsfieldClient:
             "model": model_id,
             "prompt": self._prompt_with_motion(shot),
             "duration": int(shot.duration_s),
-            "aspect_ratio": _DEFAULT_ASPECT_RATIO,
+            "aspect_ratio": self._aspect_ratio,
         }
         if media_id is not None:
             params["medias"] = [{"value": media_id, "role": _START_IMAGE_ROLE[model_id]}]

@@ -112,7 +112,7 @@ async def run(
     # --- Provider/adapter selection — the only mock-vs-real branch ----------
     if settings.mock_mode:
         vision_provider = MockVisionProvider()
-        plan_provider = MockPlanProvider()
+        plan_provider = MockPlanProvider(num_shots=settings.num_shots)
         hf = MockHiggsfieldClient()
         scorer = MockDriftScorer()
     else:
@@ -125,6 +125,7 @@ async def run(
         hf = HiggsfieldClient(
             settings.higgsfield_api_key,
             call_tool=_build_higgsfield_transport(settings),
+            aspect_ratio=settings.aspect_ratio,
         )
         scorer = ClipDriftScorer()
 
@@ -135,7 +136,8 @@ async def run(
         if state is None:
             scene = await vision.extract_scene(photo_path)
             shots = await planner.plan(
-                scene, description, plan_provider, run_id, arc_name=arc_name
+                scene, description, plan_provider, run_id,
+                arc_name=arc_name, num_shots=settings.num_shots
             )
             per_shot_costs = [await hf.preflight_cost(s) for s in shots]
             projected = sum(per_shot_costs)

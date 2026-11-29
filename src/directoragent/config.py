@@ -43,5 +43,13 @@ class Settings(BaseSettings):
     # State store
     state_db_path: str = ".directoragent/state.db"
 
+    # Output framing: passed to Higgsfield API for all shots in this run.
+    # Use "9:16" for vertical/portrait (Reels, Shorts); "16:9" for landscape.
+    aspect_ratio: str = "16:9"
+
+    # Shots per plan. 6 uses a named 6-beat arc from arcs.py; any other value
+    # uses free-form N-beat planning (arc selection skipped).
+    num_shots: int = 6
+
     # Logging
     log_level: str = "INFO"
