@@ -5,7 +5,9 @@ platform.higgsfield.ai). We stub httpx.AsyncClient.request and assert against
 the D2-confirmed Cloud API contract: (a) the auth header, (b) each route's
 method/path — submit is POST /{model_id} with the real DoP Standard body,
 (c) FLAT-REST -> MCP envelope normalization driven THROUGH the real adapter,
-(d) the 5-status vocabulary, (e) unmapped render_classes raise a clear error,
+(d) the 5-status vocabulary, (e) all render_classes map to DoP Standard
+    (DoP is the only confirmed REST Cloud model; the MCP specialization per
+    render_class is MCP-only),
 (f) 4xx/5xx surface as httpx.HTTPStatusError so the adapter's tenacity
 classifier still works, and (g) the static-cost preflight fallback.
 """
@@ -164,20 +166,42 @@ async def test_media_upload_route_sends_content_type(monkeypatch):
     assert calls[0]["json"] == {"content_type": "image/png"}
 
 
-# --- REST model catalog: one mapped class, three that must raise clearly ----
-def test_rest_catalog_maps_complex_motion_to_dop_standard():
-    assert (
-        REST_MODEL_CATALOG[RenderClass.COMPLEX_MOTION].model_id
-        == "higgsfield-ai/dop/standard"
+# --- (e) REST model catalog: all render_classes map to DoP Standard ----------
+# The REST Cloud API (platform.higgsfield.ai) exposes DoP/Soul — a DIFFERENT
+# product than the MCP catalog (Seedance/Kling/Veo/Wan).  DoP Standard is the
+# only confirmed REST model (D2), so all four render_classes map to it.
+@pytest.mark.parametrize(
+    "render_class",
+    [
+        RenderClass.COMPLEX_MOTION,
+        RenderClass.FACE,
+        RenderClass.ABSTRACT_FLUID,
+        RenderClass.WIDE_ENVIRONMENT,
+    ],
+)
+def test_all_render_classes_map_to_dop_standard(render_class):
+    assert render_class in REST_MODEL_CATALOG
+    assert REST_MODEL_CATALOG[render_class].model_id == "higgsfield-ai/dop/standard"
+
+
+@pytest.mark.parametrize(
+    ("mcp_id", "render_class"),
+    [
+        ("seedance_2_0", RenderClass.FACE),
+        ("wan2_6", RenderClass.ABSTRACT_FLUID),
+        ("veo3_1", RenderClass.WIDE_ENVIRONMENT),
+        ("kling3_0", RenderClass.COMPLEX_MOTION),
+    ],
+)
+async def test_all_mcp_ids_submit_to_dop_standard(monkeypatch, mcp_id, render_class):
+    """Every MCP catalog model id routes to the DoP Standard REST endpoint."""
+    calls = _install(
+        monkeypatch,
+        lambda m, u, k: FakeResponse(200, {"status": "queued", "request_id": "J"}),
     )
-
-
-@pytest.mark.parametrize("mcp_id", ["seedance_2_0", "wan2_6", "veo3_1"])
-async def test_unmapped_render_classes_raise_clear_error(monkeypatch, mcp_id):
-    calls = _install(monkeypatch, lambda m, u, k: FakeResponse(500))  # must NOT be hit
-    with pytest.raises(HiggsfieldError, match="no REST model mapping"):
-        await _transport()("generate_video", params={"model": mcp_id, "prompt": "x"})
-    assert calls == []  # raised before any URL was hit
+    await _transport()("generate_video", params={"model": mcp_id, "prompt": "test"})
+    assert len(calls) == 1
+    assert calls[0]["url"] == "/higgsfield-ai/dop/standard"
 
 
 async def test_unknown_mcp_model_id_raises():

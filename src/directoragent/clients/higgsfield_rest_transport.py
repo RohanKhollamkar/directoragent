@@ -104,14 +104,31 @@ class RestModel(NamedTuple):
 # product than the MCP catalog, so this is a SEPARATE mapping from ROUTING, not
 # a re-route: the planner already routed the shot (invariant #3 intact — the
 # routing function is never called here); this only translates the
-# already-routed shot into the REST product namespace. D2 maps
-# COMPLEX_MOTION -> DoP Standard: DoP
-# ("Director of Photography") is the cinematic image->video model whose
-# signature capability is real camera-motion control (the `motions` parameter),
-# matching COMPLEX_MOTION's routing intent. Mapping the other three
-# render_classes to REST models is a documented config step.
+# already-routed shot into the REST product namespace.
+#
+# DoP Standard is the ONLY confirmed REST model (D2 / platform.higgsfield.ai).
+# It is a general-purpose cinematic image-to-video model and handles all four
+# render_classes — the MCP specialization (Seedance for faces, Kling for motion,
+# Wan for abstract, Veo for wide) does not exist in the REST product line yet.
+# LIMITATION: DoP Standard ignores `duration` and `aspect_ratio` — the
+# shot's duration_s and the aspect_ratio from config have no REST equivalent
+# in the DoP Standard body. The prompt still carries the motion intent.
+# TODO(D4-catalog): expand with Soul or other confirmed REST models once the
+# full Cloud API catalog is reachable (proxy-blocked in the sandbox).
 REST_MODEL_CATALOG: dict[RenderClass, RestModel] = {
     RenderClass.COMPLEX_MOTION: RestModel(
+        model_id="higgsfield-ai/dop/standard",
+        build_body=_dop_standard_body,
+    ),
+    RenderClass.FACE: RestModel(
+        model_id="higgsfield-ai/dop/standard",
+        build_body=_dop_standard_body,
+    ),
+    RenderClass.ABSTRACT_FLUID: RestModel(
+        model_id="higgsfield-ai/dop/standard",
+        build_body=_dop_standard_body,
+    ),
+    RenderClass.WIDE_ENVIRONMENT: RestModel(
         model_id="higgsfield-ai/dop/standard",
         build_body=_dop_standard_body,
     ),
