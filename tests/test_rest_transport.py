@@ -1,15 +1,27 @@
-"""STEP 12.5/D2 — REST transport tests.
+"""STEP 12.5/D2-v2a — REST transport tests.
 
-No live calls (NO paid submit; the egress proxy also blocks
-platform.higgsfield.ai). We stub httpx.AsyncClient.request and assert against
-the D2-confirmed Cloud API contract: (a) the auth header, (b) each route's
-method/path — submit is POST /{model_id} with the real DoP Standard body,
-(c) FLAT-REST -> MCP envelope normalization driven THROUGH the real adapter,
-(d) the 5-status vocabulary, (e) all render_classes map to DoP Standard
-    (DoP is the only confirmed REST Cloud model; the MCP specialization per
-    render_class is MCP-only),
-(f) 4xx/5xx surface as httpx.HTTPStatusError so the adapter's tenacity
-classifier still works, and (g) the static-cost preflight fallback.
+No live calls (api.higgsfield.ai is blocked by the sandbox egress proxy).
+We stub httpx.AsyncClient.request and assert against the D2-v2a-confirmed
+Cloud API contract:
+
+(a) auth header: `Authorization: Key KEY_ID:KEY_SECRET`
+(b) routes: generate_video → POST /{endpoint_id}; poll/cancel/upload unchanged
+(c) per-model body shapes:
+    FACE/seedance_2_0  → bytedance/seedance-2.0/reference-to-video
+                         image_urls:[url], generate_audio:false
+    COMPLEX_MOTION/kling3_0 → kling-video/v3.0/std/image-to-video
+                         image_url:str, sound:"off", cfg_scale:0.5
+    WIDE_ENVIRONMENT/veo3_1 → bytedance/seedance-2.5/reference-to-video
+                         image_urls:[url], bitrate_mode:"high", generate_audio:false
+    ABSTRACT_FLUID/wan2_6   → wan/v2.6/image-to-video
+                         image_url:str, resolution:"720p"
+(d) status vocabulary: queued/in_progress→running, completed→succeeded,
+    nsfw/failed→failed (REST-specific nsfw must NOT poll forever)
+(e) FLAT REST -> MCP {"results":[{...}]} envelope normalization, driven
+    THROUGH the real adapter
+(f) 4xx/5xx surface as httpx.HTTPStatusError (tenacity classifier)
+(g) static-cost preflight fallback: Kling 3.0 $0.112/s, Seedance 2.5
+    $0.0738/s (confirmed); Seedance 2.0 and Wan 2.6 at routing.py placeholders
 """
 
 import httpx
@@ -21,11 +33,11 @@ from directoragent.clients.higgsfield import (
     _is_transient,
 )
 from directoragent.clients.higgsfield_rest_transport import (
-    _ROUTES,
+    REST_COST_PER_SECOND,
     REST_MODEL_CATALOG,
+    _ROUTES,
     HiggsfieldRestTransport,
 )
-from directoragent.routing import estimate_cost
 from directoragent.schema import (
     Model,
     Reference,
@@ -45,13 +57,13 @@ class FakeResponse:
 
     def raise_for_status(self):
         if self.status_code >= 400:
-            req = httpx.Request("GET", "https://platform.higgsfield.ai/x")
+            req = httpx.Request("GET", "https://api.higgsfield.ai/x")
             resp = httpx.Response(self.status_code, request=req)
             raise httpx.HTTPStatusError("err", request=req, response=resp)
 
 
 def _install(monkeypatch, handler):
-    """Patch AsyncClient.request; record calls, return handler(method, url, kwargs)."""
+    """Patch AsyncClient.request; record calls; return the call log."""
     calls: list[dict] = []
 
     async def fake_request(self, method, url, **kwargs):
@@ -73,17 +85,24 @@ def _transport():
     return HiggsfieldRestTransport(key_id="test-key", key_secret="test-secret")
 
 
-def _shot(render_class=RenderClass.COMPLEX_MOTION, model=Model.KLING_3):
+def _shot(
+    render_class: RenderClass = RenderClass.COMPLEX_MOTION,
+    model: Model = Model.KLING_3,
+    duration_s: int = 5,
+    prompt: str = "ink",
+) -> Shot:
     return Shot(
         shot_id="s", shot_name="n", shot_style="x", render_class=render_class,
         narrative_beat="b", model=model, model_reason="r", camera_motion="static",
-        motion_preset="STATIC", prompt="ink",
+        motion_preset="STATIC", prompt=prompt,
         reference=Reference(type=ReferenceType.SOURCE_PHOTO, source="https://cdn/ref.png"),
-        duration_s=5, min_drift_score=0.15,
+        duration_s=duration_s, min_drift_score=0.15,
     )
 
 
-# --- (a) auth header --------------------------------------------------------
+# ---------------------------------------------------------------------------
+# (a) auth header
+# ---------------------------------------------------------------------------
 def test_auth_header_is_key_id_colon_secret():
     t = _transport()
     assert t._client.headers["Authorization"] == "Key test-key:test-secret"
@@ -97,9 +116,16 @@ def test_missing_credentials_raise():
         HiggsfieldRestTransport(key_id="id", key_secret="")
 
 
-# --- (b) routes: the D2-confirmed Cloud API contract ------------------------
+def test_default_base_url_is_new_host():
+    t = _transport()
+    assert "api.higgsfield.ai" in str(t._client.base_url)
+
+
+# ---------------------------------------------------------------------------
+# (b) routes — D2-v2a confirmed contract
+# ---------------------------------------------------------------------------
 def test_routes_table_matches_confirmed_contract():
-    assert _ROUTES["generate_video"] == ("POST", "/{model_id}")
+    assert _ROUTES["generate_video"] == ("POST", "/{endpoint_id}")
     assert _ROUTES["job_display"] == ("GET", "/requests/{id}/status")
     assert _ROUTES["cancel"] == ("POST", "/requests/{id}/cancel")
     assert _ROUTES["media_upload"] == ("POST", "/files/generate-upload-url")
@@ -113,7 +139,7 @@ async def test_job_display_route(monkeypatch):
     await _transport()("job_display", id="JOB1")
     assert calls[0]["method"] == "GET"
     assert calls[0]["url"] == "/requests/JOB1/status"
-    # dict(httpx.Headers) lowercases keys; the value carries the auth scheme.
+    # dict(httpx.Headers) lowercases keys
     assert calls[0]["headers"]["authorization"] == "Key test-key:test-secret"
 
 
@@ -125,32 +151,6 @@ async def test_cancel_route(monkeypatch):
     await _transport()("cancel", id="JOB1")
     assert calls[0]["method"] == "POST"
     assert calls[0]["url"] == "/requests/JOB1/cancel"
-
-
-async def test_submit_posts_model_id_path_with_dop_body(monkeypatch):
-    # Submit path IS the model id; body is the confirmed DoP Standard shape —
-    # no model key, no duration, no aspect_ratio.
-    calls = _install(
-        monkeypatch,
-        lambda m, u, k: FakeResponse(200, {"status": "queued", "request_id": "JOB2"}),
-    )
-    params = {
-        "model": "kling3_0",   # COMPLEX_MOTION's MCP id -> DoP Standard over REST
-        "prompt": "ink dispersing",
-        "duration": 5,
-        "aspect_ratio": "16:9",
-        "medias": [{"value": "https://cdn/ref.png", "role": "start_image"}],
-    }
-    await _transport()("generate_video", params=params)
-    assert calls[0]["method"] == "POST"
-    assert calls[0]["url"] == "/higgsfield-ai/dop/standard"
-    assert calls[0]["json"] == {
-        "seed": None,
-        "prompt": "ink dispersing",
-        "motions": None,   # TODO(D3-motions): real DoP motion param, null for now
-        "image_url": "https://cdn/ref.png",
-        "enhance_prompt": True,
-    }
 
 
 async def test_media_upload_route_sends_content_type(monkeypatch):
@@ -166,42 +166,122 @@ async def test_media_upload_route_sends_content_type(monkeypatch):
     assert calls[0]["json"] == {"content_type": "image/png"}
 
 
-# --- (e) REST model catalog: all render_classes map to DoP Standard ----------
-# The REST Cloud API (platform.higgsfield.ai) exposes DoP/Soul — a DIFFERENT
-# product than the MCP catalog (Seedance/Kling/Veo/Wan).  DoP Standard is the
-# only confirmed REST model (D2), so all four render_classes map to it.
-@pytest.mark.parametrize(
-    "render_class",
-    [
-        RenderClass.COMPLEX_MOTION,
-        RenderClass.FACE,
-        RenderClass.ABSTRACT_FLUID,
-        RenderClass.WIDE_ENVIRONMENT,
-    ],
-)
-def test_all_render_classes_map_to_dop_standard(render_class):
-    assert render_class in REST_MODEL_CATALOG
-    assert REST_MODEL_CATALOG[render_class].model_id == "higgsfield-ai/dop/standard"
+# ---------------------------------------------------------------------------
+# (c) per-model catalog: endpoint ids and body shapes
+# ---------------------------------------------------------------------------
+def test_rest_catalog_covers_all_four_render_classes():
+    for rc in RenderClass:
+        assert rc in REST_MODEL_CATALOG, f"{rc} missing from REST_MODEL_CATALOG"
 
 
 @pytest.mark.parametrize(
-    ("mcp_id", "render_class"),
+    ("render_class", "expected_endpoint"),
     [
-        ("seedance_2_0", RenderClass.FACE),
-        ("wan2_6", RenderClass.ABSTRACT_FLUID),
-        ("veo3_1", RenderClass.WIDE_ENVIRONMENT),
-        ("kling3_0", RenderClass.COMPLEX_MOTION),
+        (RenderClass.FACE, "bytedance/seedance-2.0/reference-to-video"),
+        (RenderClass.COMPLEX_MOTION, "kling-video/v3.0/std/image-to-video"),
+        (RenderClass.WIDE_ENVIRONMENT, "bytedance/seedance-2.5/reference-to-video"),
+        (RenderClass.ABSTRACT_FLUID, "wan/v2.6/image-to-video"),
     ],
 )
-async def test_all_mcp_ids_submit_to_dop_standard(monkeypatch, mcp_id, render_class):
-    """Every MCP catalog model id routes to the DoP Standard REST endpoint."""
+def test_catalog_endpoint_ids(render_class, expected_endpoint):
+    assert REST_MODEL_CATALOG[render_class].endpoint_id == expected_endpoint
+
+
+async def test_face_shot_submits_to_seedance_20_with_array_body(monkeypatch):
     calls = _install(
         monkeypatch,
         lambda m, u, k: FakeResponse(200, {"status": "queued", "request_id": "J"}),
     )
-    await _transport()("generate_video", params={"model": mcp_id, "prompt": "test"})
-    assert len(calls) == 1
-    assert calls[0]["url"] == "/higgsfield-ai/dop/standard"
+    params = {
+        "model": "seedance_2_0",
+        "prompt": "close-up face",
+        "duration": 6,
+        "aspect_ratio": "9:16",
+        "medias": [{"value": "https://cdn/ref.png", "role": "start_image"}],
+    }
+    await _transport()("generate_video", params=params)
+    assert calls[0]["url"] == "/bytedance/seedance-2.0/reference-to-video"
+    body = calls[0]["json"]
+    # image is an ARRAY for Seedance
+    assert body["image_urls"] == ["https://cdn/ref.png"]
+    assert "image_url" not in body
+    assert body["prompt"] == "close-up face"
+    assert body["duration"] == 6
+    assert body["resolution"] == "720p"
+    assert body["aspect_ratio"] == "9:16"
+    assert body["generate_audio"] is False
+
+
+async def test_complex_motion_shot_submits_to_kling_30_with_string_body(monkeypatch):
+    calls = _install(
+        monkeypatch,
+        lambda m, u, k: FakeResponse(200, {"status": "queued", "request_id": "J"}),
+    )
+    params = {
+        "model": "kling3_0",
+        "prompt": "ink dispersing",
+        "duration": 5,
+        "aspect_ratio": "16:9",
+        "medias": [{"value": "https://cdn/ref.png", "role": "start_image"}],
+    }
+    await _transport()("generate_video", params=params)
+    assert calls[0]["url"] == "/kling-video/v3.0/std/image-to-video"
+    body = calls[0]["json"]
+    # image is a STRING for Kling
+    assert body["image_url"] == "https://cdn/ref.png"
+    assert "image_urls" not in body
+    assert body["prompt"] == "ink dispersing"
+    assert body["duration"] == 5
+    assert body["sound"] == "off"
+    assert body["cfg_scale"] == 0.5
+    # no model, no aspect_ratio, no get_cost in the REST body
+    assert "model" not in body and "aspect_ratio" not in body
+
+
+async def test_wide_environment_shot_submits_to_seedance_25_with_array_body(monkeypatch):
+    calls = _install(
+        monkeypatch,
+        lambda m, u, k: FakeResponse(200, {"status": "queued", "request_id": "J"}),
+    )
+    params = {
+        "model": "veo3_1",
+        "prompt": "wide mountain vista",
+        "duration": 8,
+        "aspect_ratio": "16:9",
+        "medias": [{"value": "https://cdn/ref.png", "role": "start_image"}],
+    }
+    await _transport()("generate_video", params=params)
+    assert calls[0]["url"] == "/bytedance/seedance-2.5/reference-to-video"
+    body = calls[0]["json"]
+    assert body["image_urls"] == ["https://cdn/ref.png"]
+    assert "image_url" not in body
+    assert body["duration"] == 8
+    assert body["bitrate_mode"] == "high"
+    assert body["generate_audio"] is False
+    assert body["resolution"] == "720p"
+
+
+async def test_abstract_fluid_shot_submits_to_wan_26_with_string_body(monkeypatch):
+    calls = _install(
+        monkeypatch,
+        lambda m, u, k: FakeResponse(200, {"status": "queued", "request_id": "J"}),
+    )
+    params = {
+        "model": "wan2_6",
+        "prompt": "liquid metal flowing",
+        "duration": 10,
+        "aspect_ratio": "16:9",
+        "medias": [{"value": "https://cdn/ref.png", "role": "image_references"}],
+    }
+    await _transport()("generate_video", params=params)
+    assert calls[0]["url"] == "/wan/v2.6/image-to-video"
+    body = calls[0]["json"]
+    assert body["image_url"] == "https://cdn/ref.png"
+    assert "image_urls" not in body
+    assert body["duration"] == 10
+    assert body["resolution"] == "720p"
+    # Wan 2.6 body has no sound, cfg_scale, bitrate_mode
+    assert "sound" not in body and "cfg_scale" not in body and "bitrate_mode" not in body
 
 
 async def test_unknown_mcp_model_id_raises():
@@ -209,80 +289,17 @@ async def test_unknown_mcp_model_id_raises():
         await _transport()("generate_video", params={"model": "soul_v2", "prompt": "x"})
 
 
-# --- (c) envelope normalization vs the adapter-facing MCP shapes ------------
-# Recorded FLAT REST responses -> the {"results":[{...}]} shapes the adapter
-# unwraps (CLAUDE.md P12.4).
-
-async def test_media_upload_normalized_to_uploads_shape(monkeypatch):
-    _install(
-        monkeypatch,
-        lambda m, u, k: FakeResponse(
-            200, {"upload_url": "https://put/here", "public_url": "https://cdn/x.png"}
-        ),
-    )
-    out = await _transport()("media_upload", filename="test.png")
-    # MCP shape the adapter's _upload_local parses: uploads[0] with these keys.
-    # The public_url stands in as media_id and later becomes the DoP image_url.
-    entry = out["uploads"][0]
-    assert entry["upload_url"] == "https://put/here"
-    assert entry["media_id"] == "https://cdn/x.png"
-    assert entry["url"] == "https://cdn/x.png"
-    assert entry["content_type"] == "image/png"
-
-
-async def test_media_import_url_is_passthrough_no_http(monkeypatch):
-    calls = _install(monkeypatch, lambda m, u, k: FakeResponse(500))  # must NOT be hit
-    out = await _transport()("media_import_url", url="https://cdn/ref.png", type="image")
-    assert out["media_id"] == "https://cdn/ref.png"
-    assert calls == []  # a public URL goes straight into image_url; no network
-
-
-async def test_poll_and_fetch_through_the_real_adapter(monkeypatch):
-    # Drive the ACTUAL adapter over the transport: a recorded completed FLAT
-    # response with the asset at video.url must surface as adapter
-    # poll()->"succeeded" and fetch_result()->the url.
-    video_url = "https://cdn/result.mp4"
-    _install(
-        monkeypatch,
-        lambda m, u, k: FakeResponse(
-            200,
-            {
-                "status": "completed",
-                "request_id": "JOB3",
-                "video": {"url": video_url},
-            },
-        ),
-    )
-    hf = HiggsfieldClient(api_key="unused", call_tool=_transport())
-    assert await hf.poll("JOB3") == "succeeded"
-    assert await hf.fetch_result("JOB3") == video_url
-
-
-async def test_images_url_fallback_for_image_models(monkeypatch):
-    _install(
-        monkeypatch,
-        lambda m, u, k: FakeResponse(
-            200,
-            {
-                "status": "completed",
-                "request_id": "JOB4",
-                "images": [{"url": "https://cdn/result.png"}],
-            },
-        ),
-    )
-    hf = HiggsfieldClient(api_key="unused", call_tool=_transport())
-    assert await hf.fetch_result("JOB4") == "https://cdn/result.png"
-
-
-# --- (d) the confirmed 5-status vocabulary ----------------------------------
+# ---------------------------------------------------------------------------
+# (d) status vocabulary
+# ---------------------------------------------------------------------------
 @pytest.mark.parametrize(
     ("rest_status", "adapter_status"),
     [
         ("queued", "running"),
         ("in_progress", "running"),
         ("completed", "succeeded"),
-        ("nsfw", "failed"),      # REST-only terminal (refunds); must not poll forever
-        ("failed", "failed"),    # refunds too
+        ("nsfw", "failed"),    # REST-only terminal; must NOT poll forever
+        ("failed", "failed"),
     ],
 )
 async def test_status_vocabulary(monkeypatch, rest_status, adapter_status):
@@ -303,51 +320,140 @@ async def test_unknown_status_stays_running_defensively(monkeypatch):
     assert await hf.poll("J") == "running"
 
 
-async def test_submit_through_the_real_adapter(monkeypatch):
-    # URL reference -> media_import_url passthrough -> the URL lands in the DoP
-    # body's image_url; the queued response yields the request_id as job id.
+# ---------------------------------------------------------------------------
+# (e) envelope normalization driven THROUGH the real adapter
+# ---------------------------------------------------------------------------
+async def test_media_upload_normalized_to_uploads_shape(monkeypatch):
+    _install(
+        monkeypatch,
+        lambda m, u, k: FakeResponse(
+            200, {"upload_url": "https://put/here", "public_url": "https://cdn/x.png"}
+        ),
+    )
+    out = await _transport()("media_upload", filename="test.png")
+    entry = out["uploads"][0]
+    assert entry["upload_url"] == "https://put/here"
+    assert entry["media_id"] == "https://cdn/x.png"
+    assert entry["url"] == "https://cdn/x.png"
+    assert entry["content_type"] == "image/png"
+
+
+async def test_media_import_url_is_passthrough_no_http(monkeypatch):
+    calls = _install(monkeypatch, lambda m, u, k: FakeResponse(500))  # must NOT be hit
+    out = await _transport()("media_import_url", url="https://cdn/ref.png", type="image")
+    assert out["media_id"] == "https://cdn/ref.png"
+    assert calls == []
+
+
+async def test_poll_and_fetch_through_the_real_adapter(monkeypatch):
+    video_url = "https://cdn/result.mp4"
+    _install(
+        monkeypatch,
+        lambda m, u, k: FakeResponse(
+            200, {"status": "completed", "request_id": "JOB3", "video": {"url": video_url}},
+        ),
+    )
+    hf = HiggsfieldClient(api_key="unused", call_tool=_transport())
+    assert await hf.poll("JOB3") == "succeeded"
+    assert await hf.fetch_result("JOB3") == video_url
+
+
+async def test_images_url_fallback_for_image_models(monkeypatch):
+    _install(
+        monkeypatch,
+        lambda m, u, k: FakeResponse(
+            200,
+            {"status": "completed", "request_id": "JOB4", "images": [{"url": "https://cdn/out.png"}]},
+        ),
+    )
+    hf = HiggsfieldClient(api_key="unused", call_tool=_transport())
+    assert await hf.fetch_result("JOB4") == "https://cdn/out.png"
+
+
+async def test_submit_through_real_adapter_kling(monkeypatch):
+    # Full-stack submit: adapter builds MCP params → transport builds Kling body
+    # → job_id returned from request_id in the queued response.
     def handler(method, url, kwargs):
-        assert url == "/higgsfield-ai/dop/standard"
+        assert url == "/kling-video/v3.0/std/image-to-video"
         return FakeResponse(200, {"status": "queued", "request_id": "SUBJOB"})
 
     calls = _install(monkeypatch, handler)
     hf = HiggsfieldClient(api_key="unused", call_tool=_transport())
-    assert await hf.submit(_shot(), "idem-1") == "SUBJOB"
+    shot = _shot(RenderClass.COMPLEX_MOTION, Model.KLING_3, duration_s=5)
+    assert await hf.submit(shot, "idem-1") == "SUBJOB"
     body = calls[0]["json"]
     assert body["image_url"] == "https://cdn/ref.png"
-    assert body["motions"] is None
-    assert body["enhance_prompt"] is True
-    assert "duration" not in body and "aspect_ratio" not in body and "model" not in body
-    # Motion still travels as the folded prompt phrase (MCP-style), since the
-    # DoP motions param is TODO(D3-motions).
+    # Motion is folded into the prompt by the adapter, NOT a REST parameter
     assert body["prompt"] == "ink Camera: locked-off static camera."
+    assert body["sound"] == "off"
+    assert "duration" in body and "model" not in body
 
 
-# --- (g) static-cost preflight fallback (RESOLVED P12.5-live #2) ------------
-async def test_preflight_cost_uses_static_table_no_http(monkeypatch):
-    calls = _install(monkeypatch, lambda m, u, k: FakeResponse(500))  # must NOT be hit
+async def test_submit_through_real_adapter_wan(monkeypatch):
+    # Wan 2.6 uses image_url (string) and the image_references role.
+    def handler(method, url, kwargs):
+        assert url == "/wan/v2.6/image-to-video"
+        return FakeResponse(200, {"status": "queued", "request_id": "WANJOB"})
+
+    calls = _install(monkeypatch, handler)
     hf = HiggsfieldClient(api_key="unused", call_tool=_transport())
-    cost = await hf.preflight_cost(_shot())
-    assert cost == pytest.approx(estimate_cost(Model.KLING_3, 5))
-    assert calls == []  # no REST cost endpoint exists; estimate is local
+    shot = _shot(RenderClass.ABSTRACT_FLUID, Model.WAN_2_6, duration_s=5)
+    assert await hf.submit(shot, "idem-2") == "WANJOB"
+    body = calls[0]["json"]
+    assert body["image_url"] == "https://cdn/ref.png"
+    assert "image_urls" not in body
+    assert body["resolution"] == "720p"
 
 
-# --- (f) 4xx/5xx surface as HTTPStatusError for the tenacity classifier ------
+# ---------------------------------------------------------------------------
+# (f) 4xx/5xx surface as HTTPStatusError for the tenacity classifier
+# ---------------------------------------------------------------------------
 async def test_500_surfaces_as_httpstatuserror_and_is_transient(monkeypatch):
     _install(monkeypatch, lambda m, u, k: FakeResponse(500))
     with pytest.raises(httpx.HTTPStatusError) as ei:
         await _transport()("job_display", id="J")
-    assert _is_transient(ei.value) is True  # tenacity WILL retry
+    assert _is_transient(ei.value) is True
 
 
 async def test_400_surfaces_as_httpstatuserror_and_is_not_transient(monkeypatch):
     _install(monkeypatch, lambda m, u, k: FakeResponse(400))
     with pytest.raises(httpx.HTTPStatusError) as ei:
         await _transport()("job_display", id="J")
-    assert _is_transient(ei.value) is False  # tenacity will NOT retry (4xx)
+    assert _is_transient(ei.value) is False
 
 
-# --- tools absent from the REST API ------------------------------------------
+# ---------------------------------------------------------------------------
+# (g) static-cost preflight with REST-specific rates
+# ---------------------------------------------------------------------------
+async def test_preflight_cost_kling_uses_confirmed_rate(monkeypatch):
+    # Kling 3.0: $0.112/s confirmed
+    calls = _install(monkeypatch, lambda m, u, k: FakeResponse(500))  # must NOT be hit
+    hf = HiggsfieldClient(api_key="unused", call_tool=_transport())
+    shot = _shot(RenderClass.COMPLEX_MOTION, Model.KLING_3, duration_s=5)
+    cost = await hf.preflight_cost(shot)
+    assert cost == pytest.approx(0.112 * 5)
+    assert calls == []
+
+
+async def test_preflight_cost_seedance_25_uses_confirmed_rate(monkeypatch):
+    # Seedance 2.5 (WIDE_ENVIRONMENT): $0.0738/s confirmed
+    calls = _install(monkeypatch, lambda m, u, k: FakeResponse(500))  # must NOT be hit
+    hf = HiggsfieldClient(api_key="unused", call_tool=_transport())
+    shot = _shot(RenderClass.WIDE_ENVIRONMENT, Model.VEO_3_1, duration_s=8)
+    cost = await hf.preflight_cost(shot)
+    assert cost == pytest.approx(0.0738 * 8)
+    assert calls == []
+
+
+def test_rest_cost_table_covers_all_render_classes():
+    for rc in RenderClass:
+        assert rc in REST_COST_PER_SECOND
+        assert REST_COST_PER_SECOND[rc] > 0
+
+
+# ---------------------------------------------------------------------------
+# tools absent from the REST API
+# ---------------------------------------------------------------------------
 @pytest.mark.parametrize("tool", ["show_generations", "models_explore", "bogus_tool"])
 async def test_unsupported_tools_raise(tool):
     with pytest.raises(HiggsfieldError, match="no REST route"):

@@ -34,7 +34,7 @@ class Settings(BaseSettings):
     higgsfield_api_key: str | None = None  # legacy/agent-mediated; dead over REST
     higgsfield_key_id: str = ""
     higgsfield_key_secret: str = ""
-    higgsfield_base_url: str = "https://platform.higgsfield.ai"
+    higgsfield_base_url: str = "https://api.higgsfield.ai"
 
     # Run mode / safety rails
     mock_mode: bool = False

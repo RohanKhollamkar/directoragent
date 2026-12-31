@@ -131,49 +131,54 @@ unused).
 - Agent-mediated (in-session demo, proven at P12.4): call_tool = the Claude agent
   invoking mcp__Higgsfield__* via the OAuth connector. Only works in a Claude
   session. This is what `main` demos with.
-- REST (P12.5, corrected to the confirmed Cloud API contract at D2): call_tool =
-  `HiggsfieldRestTransport`, authenticated httpx to `platform.higgsfield.ai`,
-  header `Authorization: Key KEY_ID:KEY_SECRET`. Runs anywhere. Config:
-  `higgsfield_key_id` + `higgsfield_key_secret` + `higgsfield_base_url`.
+- REST (D2-v2a): call_tool = `HiggsfieldRestTransport`, authenticated httpx to
+  `api.higgsfield.ai`, header `Authorization: Key KEY_ID:KEY_SECRET`. Runs
+  anywhere. Config: `higgsfield_key_id` + `higgsfield_key_secret` +
+  `higgsfield_base_url` (default `https://api.higgsfield.ai`).
   Selected in pipeline real-mode when both creds are set; ADDITIVE — agent path
   untouched.
-  - **TWO CATALOGS, one call_tool seam:** MCP exposes Seedance/Kling/Veo/Wan;
-    the REST Cloud API exposes a DIFFERENT product line (DoP/Soul) with a
-    SEPARATE credit pool (MCP plus-plan credits vs cloud.higgsfield.ai API
-    credits). `REST_MODEL_CATALOG` (transport file) maps render_class → REST
-    model; D2 maps COMPLEX_MOTION → `higgsfield-ai/dop/standard` as the
-    demonstration — the other three render_classes raise a clear
-    HiggsfieldError over REST. Full mapping is a documented config step.
-  - Endpoints (confirmed — resolves TODO(P12.5-live) #1): submit is
-    `POST /{model_id}` (the model id IS the path); poll
-    `GET /requests/{request_id}/status`; cancel
-    `POST /requests/{request_id}/cancel`. Upload: `POST
-    /files/generate-upload-url` → presigned PUT → the `public_url` becomes the
-    generation input (`image_url`); a public URL goes straight into `image_url`
-    (media_import_url is a no-network passthrough).
-  - REST envelope is FLAT (`{status, request_id, images:[{url}], video:{url}}`),
-    NOT the MCP `{"results":[…]}` wrapper; the video asset is at `video.url`.
-    Transport normalizes REST→MCP so the adapter stays shape-stable. Status
-    vocabulary (confirmed): `queued`/`in_progress` → running, `completed` →
-    succeeded, `nsfw`/`failed` → failed (BOTH refund credits); the defensive
-    unknown→running branch stays.
-  - DoP Standard body: `{"seed":null,"prompt":str,"motions":null,
-    "image_url":str,"enhance_prompt":true}` — no duration, no aspect_ratio.
-    `motions` is a REAL DoP parameter (unlike MCP, where motion folds into the
-    prompt); wired as null for now. TODO(D3-motions): map motion_preset → a DoP
-    motion value from `GET /v1/motions` once the catalog is fetched.
-  - Cost (resolves TODO(P12.5-live) #2): NO REST cost endpoint exists
-    (submit/status/cancel only — confirmed). REST `preflight_cost` degrades to
-    the static COST_PER_SECOND estimate; actual credits reconcile post-submit
-    from the terminal status (`nsfw`/`failed` refund, so only `completed`
-    costs). No generations-list endpoint either → reconcile() is
-    MCP-transport-only: over REST the transport raises HiggsfieldError, so
-    resuming a run with a crashed-SUBMITTING row fails loudly over REST
-    (known D2 limitation; fresh runs are unaffected — reconcile only fires in
-    that crash window).
-  - The sandbox egress proxy blocks platform.higgsfield.ai (CONNECT 403), so
-    REST is verified only by stubbed unit tests against the recorded contract
-    shapes; the live smoke (first paid REST submit) is deploy-time.
+  - **TWO CATALOGS, one call_tool seam:** MCP exposes Seedance/Kling/Veo/Wan
+    (MCP plus-plan credits); the REST Cloud API exposes overlapping but distinct
+    models (separate credit pool). `REST_MODEL_CATALOG` maps all four
+    render_classes to dedicated REST models — full parity as of D2-v2a:
+    - FACE           → Seedance 2.0  `bytedance/seedance-2.0/reference-to-video`
+                       body: `{image_urls:[url], prompt, duration(4-15),
+                       resolution, aspect_ratio, generate_audio:false}`
+    - COMPLEX_MOTION → Kling 3.0 Std `kling-video/v3.0/std/image-to-video`
+                       body: `{image_url:str, prompt, duration(3-15),
+                       sound:"off", cfg_scale:0.5}`
+    - WIDE_ENVIRONMENT→ Seedance 2.5 `bytedance/seedance-2.5/reference-to-video`
+                       body: `{image_urls:[url], prompt, duration(4-30),
+                       resolution, aspect_ratio, bitrate_mode:"high",
+                       generate_audio:false}`. Planner uses Veo's {4,6,8} —
+                       valid subset of [4,30].
+    - ABSTRACT_FLUID → Wan 2.6       `wan/v2.6/image-to-video`
+                       body: `{image_url:str, prompt, duration:{5,10,15},
+                       resolution}`. Planner snaps duration via
+                       clamp_duration(WAN_2_6).
+  - Endpoints (confirmed D2-v2a): submit `POST /{endpoint_id}` (endpoint IS
+    the path); poll `GET /requests/{request_id}/status`; cancel `POST
+    /requests/{request_id}/cancel`. Upload: `POST /files/generate-upload-url`
+    → presigned PUT → `public_url` becomes the generation input; a public URL
+    goes straight in (media_import_url is a no-network passthrough).
+  - REST envelope is FLAT (`{status, request_id, video:{url}}`), NOT the MCP
+    `{"results":[…]}` wrapper; video asset at `video.url`. Transport normalizes
+    REST→MCP so the adapter stays shape-stable. Status vocabulary: `queued`/
+    `in_progress` → running, `completed` → succeeded, `nsfw`/`failed` → failed
+    (BOTH refund credits); the defensive unknown→running branch stays.
+  - Motion: no camera-motion enum on REST models; `motion_preset` is folded
+    into the prompt text (same as MCP path) — never sent as a REST parameter.
+  - Cost: NO REST cost endpoint (submit/status/cancel only — confirmed).
+    `preflight_cost` uses `REST_COST_PER_SECOND` (transport file): Kling 3.0
+    $0.112/s and Seedance 2.5 $0.0738/s are confirmed published rates; Seedance
+    2.0 and Wan 2.6 use routing.py placeholders — calibrate before trusting
+    --max-cost. No generations-list endpoint → reconcile() is MCP-transport-only:
+    over REST the transport raises HiggsfieldError on reconcile (known D2-v2a
+    limitation; fresh runs are unaffected — reconcile only fires in the SUBMITTING
+    crash window).
+  - The sandbox egress proxy blocks api.higgsfield.ai (CONNECT 403); REST is
+    verified by stubbed unit tests against the recorded D2-v2a contract shapes;
+    the live smoke (first paid REST submit) is deploy-time.
 
 ### 3. route() and drift_threshold() called ONLY in the planner
 The LLM proposes a `render_class` (the closed routing key). routing.py maps
@@ -333,7 +338,7 @@ OPENAI_API_KEY=
 GOOGLE_API_KEY=
 HIGGSFIELD_KEY_ID=             # REST transport: auth is `Authorization: Key KEY_ID:KEY_SECRET`
 HIGGSFIELD_KEY_SECRET=         # REST is selected in real mode only when BOTH are set
-HIGGSFIELD_BASE_URL=https://platform.higgsfield.ai   # the default; omit unless overriding
+HIGGSFIELD_BASE_URL=https://api.higgsfield.ai   # the default; omit unless overriding
 MAX_COST_USD=10.0
 NUM_SHOTS=16                   # shots per plan; 6 uses a named arc, any other → free-form N-beat
 ASPECT_RATIO=16:9              # 9:16 for vertical Reels/Shorts; also --aspect-ratio on CLI
