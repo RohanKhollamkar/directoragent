@@ -725,22 +725,25 @@ REST model mappings for the three render_classes that have none today.
 | REST model mapping for FACE, WIDE_ENVIRONMENT, ABSTRACT_FLUID | ✅ **RESOLVED (D2-v2a)** — `REST_MODEL_CATALOG` maps all four render_classes: FACE→Seedance 2.0, COMPLEX_MOTION→Kling 3.0 Std, WIDE_ENVIRONMENT→Seedance 2.5, ABSTRACT_FLUID→Wan 2.6. Full six-shot runs now possible over REST. |
 | REST reconcile crash-safety | ✅ **RESOLVED (D2-v2b)** — `Idempotency-Key` header on submit; `show_generations` over REST returns empty (fingerprint reconcile → None → re-submit with same key → API deduplicates). |
 
-**Two-catalog reality (confirmed at deploy):** the MCP connector (higgsfield.ai)
-exposes Seedance/Kling/Veo/Wan; the REST Cloud API (cloud.higgsfield.ai) exposes
-Higgsfield's own DoP/Soul models under a different taxonomy, billed from a separate
-credit pool. One `call_tool` seam abstracts two genuinely different Higgsfield
-products. One render_class (COMPLEX_MOTION → DoP Standard, whose signature is a real
-`motions` camera-motion parameter) is mapped as a working demonstration; the other
-three raise a clear "no REST model mapping" error rather than hitting a wrong URL.
-Full render_class→DoP mapping is a documented config step.
+**Two-catalog reality (D2-v2a confirmed):** the MCP connector (higgsfield.ai)
+exposes Seedance/Kling/Veo/Wan via plus-plan credits; the REST Cloud API
+(api.higgsfield.ai) exposes Seedance 2.0/Kling 3.0 Std/Seedance 2.5/Wan 2.6 with
+a separate credit pool. `REST_MODEL_CATALOG` maps all four render_classes. One
+`call_tool` seam abstracts both products; the adapter never learns which transport
+it is talking to.
 
-**REST reconcile (D2-v2b — limitation retired):** the Cloud API has no
-request-history endpoint (`show_generations` not available over REST). The REST
-transport returns an empty list for `show_generations`, so the adapter's
-fingerprint reconcile always returns `None` → the executor re-submits with the
-same persisted `idem_key` → the API deduplicates via `Idempotency-Key` header →
-crash-safe, no double charge. The "loud failure on REST resume" limitation from
-D2-v2a is retired. MCP-transport reconcile (fingerprint-based) is unchanged.
+**REST reconcile and crash-recovery (D2-v2b — limitation retired):** the REST API
+has no generations-list endpoint, so `show_generations` over REST returns `{"results":
+[]}`. The adapter's fingerprint reconcile always returns `None` — this is intentional:
+REST crash-recovery does NOT use history lookup. Instead, the executor receives `None`,
+re-submits with the same DB-persisted `idem_key`, and the `Idempotency-Key` header
+causes the API to deduplicate — returning the original `request_id` with no double
+charge. Key facts (confirmed from Higgsfield docs): format 1–255 visible ASCII no
+whitespace (UUID recommended); no fixed expiry — intended for timeout/5xx retry, hold
+stable until initial response received; request data retained 7 days (`expires_after`
+default 604800 s); reusing a key with different parameters returns 422. MCP-transport
+reconcile (fingerprint-based via `show_generations`) is unchanged behind the same
+Protocol signature.
 
 ### Known issues (unresolved)
 

@@ -169,18 +169,22 @@ unused).
   - Motion: no camera-motion enum on REST models; `motion_preset` is folded
     into the prompt text (same as MCP path) — never sent as a REST parameter.
   - Idempotency (D2-v2b): submit sends `Idempotency-Key: <idem_key>` header on
-    `POST /{endpoint_id}`. The adapter threads `idem_key` through params so the
-    REST transport can read it; MCP tools ignore the unknown field. On crash-resume,
-    the executor re-submits with the same DB-persisted idem_key → API deduplicates
-    → crash-safe, no double charge. `rest_idem_key(run_id, shot_id, attempt_number)`
-    in the transport module is the canonical key derivation (SHA-256 → UUID-shaped
-    hex). Validity window assumed ≥24h (docs.higgsfield.ai blocked in sandbox —
-    confirm at deploy). MCP transport reconcile is UNCHANGED (fingerprint-based).
+    `POST /{endpoint_id}`. Key format: 1–255 visible ASCII, no whitespace; UUID
+    recommended (our UUID-shaped SHA-256 hex satisfies this). No fixed expiry;
+    intended for timeout/5xx retry — hold the key stable until the initial response
+    is received. Request data retained 7 days (expires_after default 604800 s).
+    Reusing a key with DIFFERENT body parameters returns 422 — keys are bound per
+    attempt (attempt_number in the derivation separates quality retries).
+    The adapter threads `idem_key` through params; MCP tools ignore the unknown
+    field. `rest_idem_key(run_id, shot_id, attempt_number)` in the transport module
+    is the canonical key derivation (SHA-256 → UUID-shaped hex).
+    MCP transport reconcile is UNCHANGED (fingerprint-based, `show_generations`).
   - Reconcile over REST (D2-v2b — LIMITATION RETIRED): `show_generations` returns
     empty over REST (no generations-list endpoint), so the adapter's fingerprint
     reconcile always returns None → executor re-submits with the same idem_key →
-    idempotency header prevents double charge. The "loud failure on REST resume"
-    limitation from D2-v2a is retired.
+    idempotency header deduplicates (original request_id returned, no double charge).
+    REST recovery uses the idempotent re-submit path, NOT history lookup.
+    The "loud failure on REST resume" limitation from D2-v2a is retired.
   - Cost: NO REST cost endpoint (submit/status/cancel only — confirmed).
     `preflight_cost` uses `REST_COST_PER_SECOND` (transport file): Kling 3.0
     $0.112/s and Seedance 2.5 $0.0738/s are confirmed published rates; Seedance

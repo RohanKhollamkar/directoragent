@@ -7,7 +7,11 @@ request body shape. The DoP placeholder from D2 is retired.
 Contract (D2-v2b — adds Idempotency-Key header support):
   - base https://api.higgsfield.ai, auth `Authorization: Key KEY_ID:KEY_SECRET`
   - submit POST /{endpoint_id} — the endpoint IS the path;
-    Idempotency-Key header prevents double-charges on retry/resume
+    Idempotency-Key header (1–255 visible ASCII, no whitespace; UUID recommended)
+    causes the API to deduplicate: a re-submit with the same key returns the
+    original request_id, no double charge.  Reusing the key with DIFFERENT body
+    parameters returns 422.  No fixed expiry; request data retained 7 days
+    (expires_after default 604800 s).  Intended for retrying on timeout/5xx.
   - poll   GET  /requests/{request_id}/status
   - cancel POST /requests/{request_id}/cancel
   - completed FLAT response: {"status":"completed","request_id":..,
@@ -71,19 +75,29 @@ def rest_idem_key(run_id: str, shot_id: str, attempt_number: int) -> str:
 
     Derivation: SHA-256 of the canonical UTF-8 string
     "{run_id}:{shot_id}:{attempt_number}", formatted as a UUID-shaped hex
-    string (8-4-4-4-12, 36 chars total). UUID format is within common API key
-    length limits and uses only URL-safe characters.
+    string (8-4-4-4-12, 36 chars total).
+
+    Key format rule (confirmed from Higgsfield docs): 1–255 visible ASCII
+    characters, no whitespace; UUID recommended. The 36-char UUID-shaped hex
+    produced here satisfies this constraint.
+
+    IMPORTANT — reusing a key with DIFFERENT parameters returns HTTP 422.
+    This is why the key is bound to (run_id, shot_id, attempt_number): every
+    quality-retry attempt gets a different attempt_number → a different key →
+    no cross-attempt deduplication conflict.
+
+    Validity / expiry: the Higgsfield docs do NOT publish a fixed expiry for
+    the idempotency key itself. The key is intended for retrying an ambiguous
+    timeout, network failure, or 5xx — i.e., hold the key stable until the
+    initial response is received. Request DATA is retained for 7 days
+    (expires_after default 604800 s); the deduplication window is within that
+    envelope. For crash-recovery the key is stored in the DB before submit, so
+    it is always available on resume regardless of process restart.
 
     The same triple always produces the same key across process restarts,
     because the inputs are all persisted (run_id and shot_id are DB primary
     keys; attempt_number is the quality-retry counter stored on the Attempt
-    row). Quality-retry attempts differ by attempt_number → different keys →
-    no cross-attempt deduplication.
-
-    Validity window: docs.higgsfield.ai was unreachable in the sandbox.
-    Assumed ≥24 h (typical REST API window); confirm and update this comment
-    once deployed. If keys expire before a realistic resume window, documents
-    it here — crash-recovery degrades to a fresh submit (same as before D2-v2b).
+    row).
     """
     raw = f"{run_id}:{shot_id}:{attempt_number}".encode()
     h = hashlib.sha256(raw).hexdigest()  # 64 lowercase hex chars
@@ -276,11 +290,14 @@ class HiggsfieldRestTransport:
         if tool == "media_confirm":
             return self._media_confirm(params)
         if tool == "show_generations":
-            # The REST API has no generations-list endpoint.  Return an empty
-            # results list so the adapter's fingerprint reconcile finds zero
-            # matches and returns None.  The executor then re-submits with the
-            # same idem_key — the Idempotency-Key header prevents a double
-            # charge (D2-v2b crash-recovery path).
+            # The REST API has no generations-list endpoint; return empty so
+            # the adapter's fingerprint reconcile finds zero matches and
+            # returns None.  This is intentional: REST crash-recovery does NOT
+            # use history lookup.  The executor receives None, re-submits with
+            # the same persisted idem_key, and the Idempotency-Key header causes
+            # the API to deduplicate — returning the original request_id with no
+            # double charge.  MCP transport still uses fingerprint reconcile;
+            # both paths recover correctly behind the same Protocol signature.
             return {"results": []}
         if tool == "models_explore":
             raise HiggsfieldError(
