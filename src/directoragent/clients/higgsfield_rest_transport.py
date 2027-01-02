@@ -1,12 +1,12 @@
-"""REST transport for the Higgsfield adapter (D2-v2b).
+"""REST transport for the Higgsfield adapter (D2-v2b / D5).
 
 Revised against the expanded Higgsfield Cloud API: four real models on
 api.higgsfield.ai, each mapped to a specific render_class with its own
 request body shape. The DoP placeholder from D2 is retired.
 
-Contract (D2-v2b — adds Idempotency-Key header support):
+Contract (D2-v2b — adds Idempotency-Key header support; D5 — real cost preflight):
   - base https://api.higgsfield.ai, auth `Authorization: Key KEY_ID:KEY_SECRET`
-  - submit POST /{endpoint_id} — the endpoint IS the path;
+  - submit  POST /{endpoint_id} — the endpoint IS the path;
     Idempotency-Key header (1–255 visible ASCII, no whitespace; UUID recommended)
     causes the API to deduplicate: a re-submit with the same key returns the
     original request_id, no double charge.  Reusing the key with DIFFERENT body
@@ -14,15 +14,23 @@ Contract (D2-v2b — adds Idempotency-Key header support):
     (expires_after default 604800 s).  Intended for retrying on timeout/5xx.
   - poll   GET  /requests/{request_id}/status
   - cancel POST /requests/{request_id}/cancel
+  - estimate POST /estimate/{endpoint_id} — same body as submit (sans image)
+    → {"usd": "<string dollar amount>"}.  No-spend; primary cost preflight (D5).
+    Cost unit is USD.  Falls back to REST_COST_PER_SECOND static rates with a
+    WARNING if the call fails (network, unexpected shape).
   - completed FLAT response: {"status":"completed","request_id":..,
     "video":{"url":..}} — video asset at video.url (unchanged from D2)
   - status vocabulary: queued|in_progress (running), completed (succeeded),
-    nsfw|failed (failed; both refund credits)
+    nsfw|failed (failed; BOTH refund credits — zero cost on these terminals).
   - upload POST /files/generate-upload-url {content_type}
     -> {upload_url, public_url}, PUT the bytes, then the public_url is the
-    generation input
-  - NO cost endpoint exists (submit/status/cancel only); static projection
-    with REST-specific per-model rates (see REST_COST_PER_SECOND).
+    generation input.
+
+COST RECONCILIATION (D5): The status endpoint is the authoritative per-request
+cost figure.  nsfw / failed / canceled / cancelled terminals are auto-refunded
+(zero actual cost); the normalized job entry carries cost_usd=0.0 for those.
+Do NOT use /models/usage for reconciliation (docs warn it lags and is not a
+billing record).  REST_COST_PER_SECOND is now FALLBACK ONLY (estimate fails).
 
 FOUR REST MODELS — one per render_class (D2-v2a confirmed schemas):
   FACE           → Seedance 2.0  bytedance/seedance-2.0/reference-to-video
@@ -108,6 +116,7 @@ def rest_idem_key(run_id: str, shot_id: str, attempt_number: int) -> str:
 # tool -> (method, path template). {endpoint_id}/{id} filled per call.
 _ROUTES: dict[str, tuple[str, str]] = {
     "generate_video": ("POST", "/{endpoint_id}"),
+    "estimate": ("POST", "/estimate/{endpoint_id}"),
     "job_display": ("GET", "/requests/{id}/status"),
     "cancel": ("POST", "/requests/{id}/cancel"),
     "media_upload": ("POST", "/files/generate-upload-url"),
@@ -322,7 +331,7 @@ class HiggsfieldRestTransport:
         # as the Idempotency-Key header; MCP tools ignore the unknown field.
         idem_key: str | None = body.pop("idem_key", None)
         if body.pop("get_cost", False):
-            return self._static_cost(mcp_model_id, body)
+            return await self._estimate_cost(mcp_model_id, body)
         rest_model = self._rest_model_for(mcp_model_id)
         method, tmpl = _ROUTES["generate_video"]
         path = tmpl.format(endpoint_id=rest_model.endpoint_id)
@@ -339,12 +348,57 @@ class HiggsfieldRestTransport:
             )
         return REST_MODEL_CATALOG[render_class]
 
-    def _static_cost(self, mcp_model_id: str | None, body: dict) -> dict:
-        """Static cost projection — no REST cost endpoint exists (D2-v2a).
+    async def _estimate_cost(self, mcp_model_id: str | None, mcp_params: dict) -> dict:
+        """Real cost preflight via POST /estimate/{endpoint_id} (D5).
 
-        Uses REST_COST_PER_SECOND (confirmed rates where available; routing.py
-        placeholders where not). Actual credits reconcile post-submit from the
-        terminal status (nsfw/failed refund, so only completed jobs cost).
+        Sends the same model body the real submit would use (minus null image
+        fields — cost is model/duration-driven, not image-driven).  Parses
+        {"usd": "<string>"} → float.  Cost unit is USD.
+
+        On any failure (network error, non-200, missing/malformed usd field),
+        logs a WARNING and falls back to _static_cost() so plan-review never
+        hard-fails on a cost lookup.
+        """
+        render_class = _MCP_ID_TO_RENDER_CLASS.get(mcp_model_id or "")
+        if render_class is None:
+            raise HiggsfieldError(
+                f"unknown MCP catalog model id {mcp_model_id!r} — cannot "
+                "estimate REST cost"
+            )
+        rest_model = REST_MODEL_CATALOG[render_class]
+        # Build the model body and strip null image fields; cost is not
+        # image-dependent (confirmed: MCP get_cost works without media).
+        raw_body = rest_model.build_body(mcp_params)
+        estimate_body = {
+            k: v for k, v in raw_body.items()
+            if v is not None and v != [None]
+        }
+        method, tmpl = _ROUTES["estimate"]
+        path = tmpl.format(endpoint_id=rest_model.endpoint_id)
+        try:
+            resp = await self._request(method, path, json=estimate_body)
+            usd_str = resp.get("usd")
+            if usd_str is None:
+                raise ValueError(f"estimate response missing 'usd' field: {resp!r}")
+            usd = float(usd_str)
+        except Exception as exc:
+            log.warning(
+                "REST /estimate/%s failed (%s); falling back to static rate",
+                rest_model.endpoint_id, exc,
+            )
+            return self._static_cost(mcp_model_id, mcp_params)
+        # Return in the same {"cost":{"credits":N,...}} shape the adapter reads,
+        # with the USD value stored there (REST cost unit is USD, not credits).
+        return {"cost": {"credits": usd, "credits_exact": usd}}
+
+    def _static_cost(self, mcp_model_id: str | None, body: dict) -> dict:
+        """FALLBACK ONLY (D5) — real preflight is _estimate_cost().
+
+        Used when POST /estimate/{endpoint_id} fails.  Uses REST_COST_PER_SECOND
+        (confirmed rates for Kling 3.0 / Seedance 2.5; routing.py placeholders
+        for Seedance 2.0 / Wan 2.6 — calibrate those before trusting --max-cost
+        in REST mode).  Cost unit is USD (stored in the "credits" field because
+        that is what the adapter's preflight_cost() reads).
         """
         render_class = _MCP_ID_TO_RENDER_CLASS.get(mcp_model_id or "")
         if render_class is None:
@@ -415,6 +469,11 @@ class HiggsfieldRestTransport:
         expects (via _job_entry()). Status remapped via _STATUS_MAP; asset URL
         from video.url (falling back to images[0].url) goes to
         results[0].results.rawUrl (the shape adapter.fetch_result reads).
+
+        Cost reconciliation (D5): terminal failed/nsfw/canceled statuses are
+        auto-refunded by Higgsfield — zero actual cost.  The normalized entry
+        carries cost_usd=0.0 for those terminals so the executor can reconcile
+        after polling.  The status endpoint is the authoritative cost source.
         """
         if not isinstance(rest, dict):
             raise HiggsfieldError(f"unexpected REST job response: {rest!r}")
@@ -432,5 +491,20 @@ class HiggsfieldRestTransport:
             url = images[0].get("url")
         if url:
             entry["results"] = {"rawUrl": url}
+
+        # Cost reconciliation: failed/nsfw/canceled terminals are auto-refunded
+        # (zero actual cost).  Pass through cost from the status response when
+        # present (field name TBD by the live API; included when the response
+        # carries it).  Completed with no cost field: executor uses preflight.
+        _terminal_zero_cost = {"failed", "nsfw", "canceled", "cancelled"}
+        if status in _terminal_zero_cost:
+            entry["cost_usd"] = 0.0
+        else:
+            raw_cost = rest.get("cost_usd") or rest.get("credits")
+            if raw_cost is not None:
+                try:
+                    entry["cost_usd"] = float(raw_cost)
+                except (TypeError, ValueError):
+                    pass
 
         return {"results": [entry]}

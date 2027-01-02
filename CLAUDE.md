@@ -185,11 +185,16 @@ unused).
     idempotency header deduplicates (original request_id returned, no double charge).
     REST recovery uses the idempotent re-submit path, NOT history lookup.
     The "loud failure on REST resume" limitation from D2-v2a is retired.
-  - Cost: NO REST cost endpoint (submit/status/cancel only — confirmed).
-    `preflight_cost` uses `REST_COST_PER_SECOND` (transport file): Kling 3.0
-    $0.112/s and Seedance 2.5 $0.0738/s are confirmed published rates; Seedance
-    2.0 and Wan 2.6 use routing.py placeholders — calibrate before trusting
-    --max-cost.
+  - Cost (D5): `POST /estimate/{endpoint_id}` is the PRIMARY cost preflight —
+    same body as submit (null image fields stripped), response `{"usd":"<str>"}`.
+    Cost unit is USD.  Falls back to `REST_COST_PER_SECOND` static table with
+    a WARNING on any failure (network, unexpected shape).  Kling 3.0 $0.112/s
+    and Seedance 2.5 $0.0738/s are confirmed published rates; Seedance 2.0 and
+    Wan 2.6 use routing.py placeholders — FALLBACK ONLY, calibrate for accuracy.
+    Cost reconciliation: `failed`/`nsfw`/`canceled` terminals are auto-refunded
+    (zero actual cost); the normalized job entry carries `cost_usd=0.0` for
+    those statuses.  Do NOT use `/models/usage` (docs warn it lags).
+    "NO REST cost endpoint" limitation from D2-v2a is RETIRED.
   - The sandbox egress proxy blocks api.higgsfield.ai (CONNECT 403); REST is
     verified by stubbed unit tests against the recorded D2-v2b contract shapes;
     the live smoke (first paid REST submit) is deploy-time.

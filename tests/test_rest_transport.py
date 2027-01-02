@@ -1,4 +1,4 @@
-"""D2-v2a/D2-v2b — REST transport tests.
+"""D2-v2a / D2-v2b / D5 — REST transport tests.
 
 No live calls (api.higgsfield.ai is blocked by the sandbox egress proxy).
 We stub httpx.AsyncClient.request and assert against the confirmed contract:
@@ -19,14 +19,19 @@ We stub httpx.AsyncClient.request and assert against the confirmed contract:
 (e) FLAT REST -> MCP {"results":[{...}]} envelope normalization, driven
     THROUGH the real adapter
 (f) 4xx/5xx surface as httpx.HTTPStatusError (tenacity classifier)
-(g) static-cost preflight fallback: Kling 3.0 $0.112/s, Seedance 2.5
-    $0.0738/s (confirmed); Seedance 2.0 and Wan 2.6 at routing.py placeholders
+(g) D5 — real cost preflight (POST /estimate/{endpoint_id}):
+    hits the estimate endpoint with the correct per-model body;
+    parses {"usd":"<string>"} → float;
+    falls back to REST_COST_PER_SECOND static rates with a WARNING on failure;
+    failed/nsfw/canceled terminals reconcile to zero cost (cost_usd=0.0).
 (h) D2-v2b — Idempotency-Key header:
     rest_idem_key() is deterministic across instantiations;
     submit sends Idempotency-Key header;
     resume (same idem_key) re-sends identical header;
     show_generations returns empty so reconcile returns None gracefully
 """
+
+import logging
 
 import httpx
 import pytest
@@ -435,32 +440,177 @@ async def test_400_surfaces_as_httpstatuserror_and_is_not_transient(monkeypatch)
 
 
 # ---------------------------------------------------------------------------
-# (g) static-cost preflight with REST-specific rates
+# (g) D5 — real cost preflight via POST /estimate/{endpoint_id}
 # ---------------------------------------------------------------------------
-async def test_preflight_cost_kling_uses_confirmed_rate(monkeypatch):
-    # Kling 3.0: $0.112/s confirmed
-    calls = _install(monkeypatch, lambda m, u, k: FakeResponse(500))  # must NOT be hit
+async def test_preflight_cost_hits_estimate_endpoint_for_kling(monkeypatch):
+    # Primary path: adapter.preflight_cost → POST /estimate/kling-video/...
+    # Returns {"usd":"0.56"} → 0.56 float.
+    calls = _install(
+        monkeypatch,
+        lambda m, u, k: FakeResponse(200, {"usd": "0.56"}),
+    )
     hf = HiggsfieldClient(api_key="unused", call_tool=_transport())
     shot = _shot(RenderClass.COMPLEX_MOTION, Model.KLING_3, duration_s=5)
     cost = await hf.preflight_cost(shot)
-    assert cost == pytest.approx(0.112 * 5)
-    assert calls == []
+    assert cost == pytest.approx(0.56)
+    assert len(calls) == 1
+    assert calls[0]["method"] == "POST"
+    assert calls[0]["url"] == "/estimate/kling-video/v3.0/std/image-to-video"
 
 
-async def test_preflight_cost_seedance_25_uses_confirmed_rate(monkeypatch):
-    # Seedance 2.5 (WIDE_ENVIRONMENT): $0.0738/s confirmed
-    calls = _install(monkeypatch, lambda m, u, k: FakeResponse(500))  # must NOT be hit
+async def test_preflight_cost_hits_estimate_endpoint_for_seedance_20(monkeypatch):
+    calls = _install(
+        monkeypatch,
+        lambda m, u, k: FakeResponse(200, {"usd": "0.40"}),
+    )
+    hf = HiggsfieldClient(api_key="unused", call_tool=_transport())
+    shot = _shot(RenderClass.FACE, Model.SEEDANCE_2, duration_s=5)
+    cost = await hf.preflight_cost(shot)
+    assert cost == pytest.approx(0.40)
+    assert calls[0]["url"] == "/estimate/bytedance/seedance-2.0/reference-to-video"
+
+
+async def test_preflight_cost_hits_estimate_endpoint_for_seedance_25(monkeypatch):
+    calls = _install(
+        monkeypatch,
+        lambda m, u, k: FakeResponse(200, {"usd": "0.5904"}),
+    )
     hf = HiggsfieldClient(api_key="unused", call_tool=_transport())
     shot = _shot(RenderClass.WIDE_ENVIRONMENT, Model.VEO_3_1, duration_s=8)
     cost = await hf.preflight_cost(shot)
+    assert cost == pytest.approx(0.5904)
+    assert calls[0]["url"] == "/estimate/bytedance/seedance-2.5/reference-to-video"
+
+
+async def test_preflight_cost_hits_estimate_endpoint_for_wan(monkeypatch):
+    calls = _install(
+        monkeypatch,
+        lambda m, u, k: FakeResponse(200, {"usd": "0.40"}),
+    )
+    hf = HiggsfieldClient(api_key="unused", call_tool=_transport())
+    shot = _shot(RenderClass.ABSTRACT_FLUID, Model.WAN_2_6, duration_s=5)
+    cost = await hf.preflight_cost(shot)
+    assert cost == pytest.approx(0.40)
+    assert calls[0]["url"] == "/estimate/wan/v2.6/image-to-video"
+
+
+async def test_preflight_cost_parses_usd_string_to_float(monkeypatch):
+    # {"usd":"0.094"} (string) must parse to 0.094 (float).
+    _install(monkeypatch, lambda m, u, k: FakeResponse(200, {"usd": "0.094"}))
+    hf = HiggsfieldClient(api_key="unused", call_tool=_transport())
+    shot = _shot(RenderClass.COMPLEX_MOTION, Model.KLING_3, duration_s=5)
+    cost = await hf.preflight_cost(shot)
+    assert cost == pytest.approx(0.094)
+
+
+async def test_preflight_cost_estimate_body_has_no_null_image_field(monkeypatch):
+    # No media in the preflight; null image fields must be stripped from the
+    # estimate body (cost is model/duration-driven, not image-driven).
+    calls = _install(
+        monkeypatch,
+        lambda m, u, k: FakeResponse(200, {"usd": "0.56"}),
+    )
+    hf = HiggsfieldClient(api_key="unused", call_tool=_transport())
+    shot = _shot(RenderClass.COMPLEX_MOTION, Model.KLING_3, duration_s=5)
+    await hf.preflight_cost(shot)
+    body = calls[0]["json"]
+    # image_url (Kling body) must not be present (was None, stripped)
+    assert "image_url" not in body
+    assert "image_urls" not in body
+    # Core cost-relevant fields are present
+    assert body["duration"] == 5
+    assert "prompt" in body
+
+
+async def test_preflight_cost_falls_back_to_kling_static_rate_on_estimate_failure(
+    monkeypatch, caplog
+):
+    # Estimate endpoint → 500 → fallback to static Kling 3.0 rate ($0.112/s).
+    calls = _install(monkeypatch, lambda m, u, k: FakeResponse(500))
+    hf = HiggsfieldClient(api_key="unused", call_tool=_transport())
+    shot = _shot(RenderClass.COMPLEX_MOTION, Model.KLING_3, duration_s=5)
+    with caplog.at_level(logging.WARNING):
+        cost = await hf.preflight_cost(shot)
+    assert cost == pytest.approx(0.112 * 5)
+    # The estimate endpoint WAS hit (and failed); static fallback used.
+    assert len(calls) == 1
+    assert "/estimate/" in calls[0]["url"]
+    assert "falling back" in caplog.text.lower()
+
+
+async def test_preflight_cost_falls_back_to_seedance_25_static_rate_on_estimate_failure(
+    monkeypatch, caplog
+):
+    # Estimate endpoint → 500 → fallback to static Seedance 2.5 rate ($0.0738/s).
+    _install(monkeypatch, lambda m, u, k: FakeResponse(500))
+    hf = HiggsfieldClient(api_key="unused", call_tool=_transport())
+    shot = _shot(RenderClass.WIDE_ENVIRONMENT, Model.VEO_3_1, duration_s=8)
+    with caplog.at_level(logging.WARNING):
+        cost = await hf.preflight_cost(shot)
     assert cost == pytest.approx(0.0738 * 8)
-    assert calls == []
+
+
+async def test_preflight_cost_falls_back_on_missing_usd_field(monkeypatch, caplog):
+    # Estimate returns 200 but no "usd" key → treated as a failure → fallback.
+    _install(monkeypatch, lambda m, u, k: FakeResponse(200, {"error": "model busy"}))
+    hf = HiggsfieldClient(api_key="unused", call_tool=_transport())
+    shot = _shot(RenderClass.COMPLEX_MOTION, Model.KLING_3, duration_s=5)
+    with caplog.at_level(logging.WARNING):
+        cost = await hf.preflight_cost(shot)
+    assert cost == pytest.approx(0.112 * 5)
 
 
 def test_rest_cost_table_covers_all_render_classes():
     for rc in RenderClass:
         assert rc in REST_COST_PER_SECOND
         assert REST_COST_PER_SECOND[rc] > 0
+
+
+# Cost reconciliation: failed/nsfw/canceled terminals → zero cost
+@pytest.mark.parametrize("rest_status", ["failed", "nsfw", "canceled", "cancelled"])
+async def test_terminal_failed_status_reconciles_to_zero_cost(monkeypatch, rest_status):
+    _install(
+        monkeypatch,
+        lambda m, u, k: FakeResponse(200, {"status": rest_status, "request_id": "J"}),
+    )
+    # Call the transport directly to inspect the normalized envelope.
+    result = await _transport()("job_display", id="J")
+    entry = result["results"][0]
+    assert entry["status"] == "failed"          # remapped via _STATUS_MAP
+    assert entry.get("cost_usd") == 0.0         # auto-refunded; zero actual cost
+
+
+async def test_completed_status_has_no_forced_cost_usd(monkeypatch):
+    # A completed job with no cost field in the REST response should not force
+    # cost_usd=0 (the executor uses the preflight estimate instead).
+    _install(
+        monkeypatch,
+        lambda m, u, k: FakeResponse(
+            200, {"status": "completed", "request_id": "J", "video": {"url": "https://cdn/v.mp4"}}
+        ),
+    )
+    result = await _transport()("job_display", id="J")
+    entry = result["results"][0]
+    # Transport-level: "completed" is the raw REST status (not remapped by _STATUS_MAP).
+    # The adapter's poll() further maps "completed" → "succeeded"; tested separately.
+    assert entry["status"] == "completed"
+    # No cost_usd forced on completed jobs without a cost field.
+    assert "cost_usd" not in entry
+
+
+async def test_completed_status_passes_through_cost_field_when_present(monkeypatch):
+    # If the REST status response includes a cost_usd field, it is passed through.
+    _install(
+        monkeypatch,
+        lambda m, u, k: FakeResponse(
+            200,
+            {"status": "completed", "request_id": "J",
+             "cost_usd": "0.672", "video": {"url": "https://cdn/v.mp4"}},
+        ),
+    )
+    result = await _transport()("job_display", id="J")
+    entry = result["results"][0]
+    assert entry["cost_usd"] == pytest.approx(0.672)
 
 
 # ---------------------------------------------------------------------------
