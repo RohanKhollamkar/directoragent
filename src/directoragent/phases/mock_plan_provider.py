@@ -95,7 +95,22 @@ _PLAN = {
 
 
 class MockPlanProvider:
+    def __init__(self, num_shots: int = 6) -> None:
+        self._num_shots = num_shots
+
     async def complete(self, image_path: str, prompt: str) -> str:
         if "SELECT_ARC" in prompt:
             return json.dumps(_ARC_CHOICE)
-        return json.dumps(_PLAN)
+        # For the standard 6-shot case return the canned plan verbatim so
+        # narrative_beat values match the dramatic arc (tests rely on this).
+        if self._num_shots == 6:
+            return json.dumps(_PLAN)
+        # For N != 6, cycle the canned shots and renumber them.
+        base = _PLAN["shots"]
+        shots = []
+        for i in range(self._num_shots):
+            template = dict(base[i % len(base)])
+            template["shot_name"] = f"Shot {i + 1}"
+            template["narrative_beat"] = f"shot {i + 1}"
+            shots.append(template)
+        return json.dumps({"shots": shots})

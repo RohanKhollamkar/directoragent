@@ -7,9 +7,9 @@ to revisit decisions marked LOCKED. Do not modify files marked IMMUTABLE.
 ---
 
 ## What this project is
-DirectorAgent: one photo + scene description → 6-shot production storyboard
-via Higgsfield MCP. Five deterministic phases, parallel fan-out on Phase 3,
-CLIP drift detection on Phase 4.
+DirectorAgent: one photo + scene description → N-shot production storyboard
+(default 16) via Higgsfield MCP. Five deterministic phases, parallel fan-out
+on Phase 3, CLIP drift detection on Phase 4.
 
 ---
 
@@ -62,7 +62,7 @@ src/directoragent/
     executor.py           ← STEP 7  ← NEXT (fan-out, submit, poll, drift, quality-retry)
     assembler.py          ← STEP 8  (RunState -> Storyboard)
   pipeline.py             ← STEP 9  (wires phases, owns cost ceiling, injects mocks)
-  cli.py                  ← STEP 10 (typer: run / resume / status / list; --arc, --review)
+  cli.py                  ← STEP 10 (typer: run / resume / status / list; --arc, --execute)
 tests/                    ← STEP 11
 ```
 Always ask: what step am I on? Do not skip ahead.
@@ -131,49 +131,76 @@ unused).
 - Agent-mediated (in-session demo, proven at P12.4): call_tool = the Claude agent
   invoking mcp__Higgsfield__* via the OAuth connector. Only works in a Claude
   session. This is what `main` demos with.
-- REST (P12.5, corrected to the confirmed Cloud API contract at D2): call_tool =
-  `HiggsfieldRestTransport`, authenticated httpx to `platform.higgsfield.ai`,
-  header `Authorization: Key KEY_ID:KEY_SECRET`. Runs anywhere. Config:
-  `higgsfield_key_id` + `higgsfield_key_secret` + `higgsfield_base_url`.
+- REST (D2-v2a): call_tool = `HiggsfieldRestTransport`, authenticated httpx to
+  `api.higgsfield.ai`, header `Authorization: Key KEY_ID:KEY_SECRET`. Runs
+  anywhere. Config: `higgsfield_key_id` + `higgsfield_key_secret` +
+  `higgsfield_base_url` (default `https://api.higgsfield.ai`).
   Selected in pipeline real-mode when both creds are set; ADDITIVE — agent path
   untouched.
-  - **TWO CATALOGS, one call_tool seam:** MCP exposes Seedance/Kling/Veo/Wan;
-    the REST Cloud API exposes a DIFFERENT product line (DoP/Soul) with a
-    SEPARATE credit pool (MCP plus-plan credits vs cloud.higgsfield.ai API
-    credits). `REST_MODEL_CATALOG` (transport file) maps render_class → REST
-    model; D2 maps COMPLEX_MOTION → `higgsfield-ai/dop/standard` as the
-    demonstration — the other three render_classes raise a clear
-    HiggsfieldError over REST. Full mapping is a documented config step.
-  - Endpoints (confirmed — resolves TODO(P12.5-live) #1): submit is
-    `POST /{model_id}` (the model id IS the path); poll
-    `GET /requests/{request_id}/status`; cancel
-    `POST /requests/{request_id}/cancel`. Upload: `POST
-    /files/generate-upload-url` → presigned PUT → the `public_url` becomes the
-    generation input (`image_url`); a public URL goes straight into `image_url`
-    (media_import_url is a no-network passthrough).
-  - REST envelope is FLAT (`{status, request_id, images:[{url}], video:{url}}`),
-    NOT the MCP `{"results":[…]}` wrapper; the video asset is at `video.url`.
-    Transport normalizes REST→MCP so the adapter stays shape-stable. Status
-    vocabulary (confirmed): `queued`/`in_progress` → running, `completed` →
-    succeeded, `nsfw`/`failed` → failed (BOTH refund credits); the defensive
-    unknown→running branch stays.
-  - DoP Standard body: `{"seed":null,"prompt":str,"motions":null,
-    "image_url":str,"enhance_prompt":true}` — no duration, no aspect_ratio.
-    `motions` is a REAL DoP parameter (unlike MCP, where motion folds into the
-    prompt); wired as null for now. TODO(D3-motions): map motion_preset → a DoP
-    motion value from `GET /v1/motions` once the catalog is fetched.
-  - Cost (resolves TODO(P12.5-live) #2): NO REST cost endpoint exists
-    (submit/status/cancel only — confirmed). REST `preflight_cost` degrades to
-    the static COST_PER_SECOND estimate; actual credits reconcile post-submit
-    from the terminal status (`nsfw`/`failed` refund, so only `completed`
-    costs). No generations-list endpoint either → reconcile() is
-    MCP-transport-only: over REST the transport raises HiggsfieldError, so
-    resuming a run with a crashed-SUBMITTING row fails loudly over REST
-    (known D2 limitation; fresh runs are unaffected — reconcile only fires in
-    that crash window).
-  - The sandbox egress proxy blocks platform.higgsfield.ai (CONNECT 403), so
-    REST is verified only by stubbed unit tests against the recorded contract
-    shapes; the live smoke (first paid REST submit) is deploy-time.
+  - **TWO CATALOGS, one call_tool seam:** MCP exposes Seedance/Kling/Veo/Wan
+    (MCP plus-plan credits); the REST Cloud API exposes overlapping but distinct
+    models (separate credit pool). `REST_MODEL_CATALOG` maps all four
+    render_classes to dedicated REST models — full parity as of D2-v2a:
+    - FACE           → Seedance 2.0  `bytedance/seedance-2.0/reference-to-video`
+                       body: `{image_urls:[url], prompt, duration(4-15),
+                       resolution, aspect_ratio, generate_audio:false}`
+    - COMPLEX_MOTION → Kling 3.0 Std `kling-video/v3.0/std/image-to-video`
+                       body: `{image_url:str, prompt, duration(3-15),
+                       sound:"off", cfg_scale:0.5}`
+    - WIDE_ENVIRONMENT→ Seedance 2.5 `bytedance/seedance-2.5/reference-to-video`
+                       body: `{image_urls:[url], prompt, duration(4-30),
+                       resolution, aspect_ratio, bitrate_mode:"high",
+                       generate_audio:false}`. Planner uses Veo's {4,6,8} —
+                       valid subset of [4,30].
+    - ABSTRACT_FLUID → Wan 2.6       `wan/v2.6/image-to-video`
+                       body: `{image_url:str, prompt, duration:{5,10,15},
+                       resolution}`. Planner snaps duration via
+                       clamp_duration(WAN_2_6).
+  - Endpoints (confirmed D2-v2a): submit `POST /{endpoint_id}` (endpoint IS
+    the path); poll `GET /requests/{request_id}/status`; cancel `POST
+    /requests/{request_id}/cancel`. Upload: `POST /files/generate-upload-url`
+    → presigned PUT → `public_url` becomes the generation input; a public URL
+    goes straight in (media_import_url is a no-network passthrough).
+  - REST envelope is FLAT (`{status, request_id, video:{url}}`), NOT the MCP
+    `{"results":[…]}` wrapper; video asset at `video.url`. Transport normalizes
+    REST→MCP so the adapter stays shape-stable. Status vocabulary: `queued`/
+    `in_progress` → running, `completed` → succeeded, `nsfw`/`failed` → failed
+    (BOTH refund credits); the defensive unknown→running branch stays.
+  - Motion: no camera-motion enum on REST models; `motion_preset` is folded
+    into the prompt text (same as MCP path) — never sent as a REST parameter.
+  - Idempotency (D2-v2b): submit sends `Idempotency-Key: <idem_key>` header on
+    `POST /{endpoint_id}`. Key format: 1–255 visible ASCII, no whitespace; UUID
+    recommended (our UUID-shaped SHA-256 hex satisfies this). No fixed expiry;
+    intended for timeout/5xx retry — hold the key stable until the initial response
+    is received. Request data retained 7 days (expires_after default 604800 s).
+    Reusing a key with DIFFERENT body parameters returns 422 — keys are bound per
+    attempt (attempt_number in the derivation separates quality retries).
+    The adapter threads `idem_key` through params; MCP tools ignore the unknown
+    field. `rest_idem_key(run_id, shot_id, attempt_number)` in the transport module
+    is the canonical key derivation (SHA-256 → UUID-shaped hex).
+    MCP transport reconcile is UNCHANGED (fingerprint-based, `show_generations`).
+  - Reconcile over REST (D2-v2b — LIMITATION RETIRED): `show_generations` returns
+    empty over REST (no generations-list endpoint), so the adapter's fingerprint
+    reconcile always returns None → executor re-submits with the same idem_key →
+    idempotency header deduplicates (original request_id returned, no double charge).
+    REST recovery uses the idempotent re-submit path, NOT history lookup.
+    The "loud failure on REST resume" limitation from D2-v2a is retired.
+  - Cost (D5/D5b — FAIL-CLOSED): `POST /estimate/{endpoint_id}` is the ONLY
+    cost preflight over REST — same body as submit (null image fields stripped),
+    response `{"usd":"<str>"}`.  Cost unit is USD.  There is NO static fallback:
+    if the call fails (network/5xx after tenacity retries, missing or unparseable
+    `usd` field), the transport raises `HiggsfieldError("cost estimate
+    unavailable; refusing to gate spend on an approximation")`, the pipeline
+    converts it to `CostPreviewUnavailableError`, and the CLI/web layer surfaces
+    it as a clean named error.  A spend gate must not proceed on a fabricated
+    cost — `REST_COST_PER_SECOND` and `_static_cost()` are DELETED (D5b).
+    Cost reconciliation: `failed`/`nsfw`/`canceled` terminals are auto-refunded
+    (zero actual cost); the normalized job entry carries `cost_usd=0.0` for
+    those statuses.  Do NOT use `/models/usage` (docs warn it lags).
+    "NO REST cost endpoint" and "static cost fallback" limitations are RETIRED.
+  - The sandbox egress proxy blocks api.higgsfield.ai (CONNECT 403); REST is
+    verified by stubbed unit tests against the recorded D2-v2b contract shapes;
+    the live smoke (first paid REST submit) is deploy-time.
 
 ### 3. route() and drift_threshold() called ONLY in the planner
 The LLM proposes a `render_class` (the closed routing key). routing.py maps
@@ -230,8 +257,8 @@ The planner clamps each shot's `duration_s` to its routed model's allowed set
 AFTER route() assigns the model (the clamp needs the model, so it cannot happen
 in the LLM output). Log original vs clamped when they differ. There is NO hard
 total-duration bound — the old [60,180] gate is removed (model caps can make it
-unsatisfiable; e.g. six Veo shots max at 48s). Plan validation = exactly 6
-shots + valid render_classes only.
+unsatisfiable; e.g. six Veo shots max at 48s). Plan validation = exactly
+num_shots shots (default 16) + valid render_classes only.
 
 ## Cost units (P12)
 Higgsfield bills in CREDITS, and generate_video supports `get_cost: true` as a
@@ -262,6 +289,18 @@ SUBMITTING      → reconcile(idem_key) → if job_id found: record + re-poll
 RETRYABLE       → continue quality-retry loop from current attempt_number
 PENDING / none  → start quality-retry loop from attempt 1
 ```
+
+---
+
+## Plan-review default (`da run`)
+`da run` **always stops after the planning phase** by default: it persists the
+plan as `RunStatus.PLANNING`, prints every shot's prompt / model / cost, then
+exits. The user reviews, then runs `da resume <run_id>` to execute.
+
+Pass `--execute` to skip confirmation and run end-to-end in one command.
+CI and scripts that run non-interactively must pass `--execute`.
+The old `--review` flag is a silent backward-compatible no-op (review is the
+default now). `plan_only = not execute` in cli.py.
 
 ---
 
@@ -307,7 +346,7 @@ RETRYABLE = {FAILED_DRIFT, FAILED_ERROR}
 IN_FLIGHT = {RUNNING, SCORING}
 
 # RunStatus
-PLANNING (plan persisted, not executed — used by --review) | EXECUTING | COMPLETE | ABORTED
+PLANNING (plan persisted, not executed — default after `da run`; `da resume` executes) | EXECUTING | COMPLETE | ABORTED
 ```
 
 ---
@@ -321,8 +360,10 @@ OPENAI_API_KEY=
 GOOGLE_API_KEY=
 HIGGSFIELD_KEY_ID=             # REST transport: auth is `Authorization: Key KEY_ID:KEY_SECRET`
 HIGGSFIELD_KEY_SECRET=         # REST is selected in real mode only when BOTH are set
-HIGGSFIELD_BASE_URL=https://platform.higgsfield.ai   # the default; omit unless overriding
+HIGGSFIELD_BASE_URL=https://api.higgsfield.ai   # the default; omit unless overriding
 MAX_COST_USD=10.0
+NUM_SHOTS=16                   # shots per plan; 6 uses a named arc, any other → free-form N-beat
+ASPECT_RATIO=16:9              # 9:16 for vertical Reels/Shorts; also --aspect-ratio on CLI
 LOG_LEVEL=INFO
 ```
 `HIGGSFIELD_API_KEY` is legacy and unused. config.py still reads it

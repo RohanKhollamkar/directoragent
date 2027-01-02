@@ -1,6 +1,6 @@
 # DirectorAgent
 
-One photo + one scene description → a six-shot cinematic storyboard, generated
+One photo + one scene description → an N-shot cinematic storyboard (default 16), generated
 via Higgsfield. DirectorAgent runs a deterministic five-phase DAG — **Vision →
 Planner → Executor + Drift → Assembler** — where an LLM proposes *what* each
 shot is (style, prompt, narrative beat) but never *how* it is rendered: model
@@ -13,14 +13,18 @@ attempt, retry, score, and credit is an immutable row in SQLite).
 ```bash
 pip install -e ".[dev]"
 da run assets/test.png "a lone figure on a neon street" --mock
+# → prints the shot plan and stops (review is the default)
+da resume <run_id> --mock
+# → executes the plan: fan-out, drift scoring, quality-retry, assembly
 da status <run_id>   # per-shot status, drift scores, cost
 da list              # all runs
 ```
 
-That is the **full pipeline** — vision, planning, parallel fan-out, drift
-scoring, quality-retry, assembly — with **no API keys, no cost, in under 10
-seconds**. CI runs exactly this. Mock and real mode share every line of phase
-code; only the injected clients differ.
+`da run` **always pauses after planning** so you can review prompts, models,
+and projected cost before any credits are spent.  Pass `--execute` to skip the
+confirmation step and run end-to-end in one command. CI uses `--execute`.
+Mock and real mode share every line of phase code; only the injected clients
+differ.
 
 ## Try the full demo
 
@@ -32,8 +36,8 @@ One mock-mode script (no credentials, no cost) walks every path in order:
 
 | Step | What it shows |
 |---|---|
-| A.4 | A full six-shot run: shot grid, first-try yield, total cost |
-| B.1–B.2 | `--review` prints the plan and projected cost, then stops: run is `planning`, every shot `pending`, $0 spent |
+| A.4 | A full 16-shot run via `--execute` (skips plan review): shot grid, first-try yield, total cost |
+| B.1–B.2 | Default plan-only: plan printed, run is `planning`, every shot `pending`, $0 spent |
 | B.3–B.4 | `da resume` executes the reviewed plan: run is `complete` |
 | B.5 | A second `resume` resubmits nothing: same job ids, same cost |
 | C.1 | The quality-retry path, via `scripts/retry_demo.py` |
@@ -61,11 +65,13 @@ run total_cost: 2.00
 
 ## Plan review before spend
 
-`--review` plans, persists the run as `PLANNING`, prints every shot's prompt /
-model / cost, and stops. `da resume <run_id>` executes it later:
+`da run` **always stops after planning** by default — it persists the run as
+`PLANNING`, prints every shot's prompt / model / cost, and waits.  Pass
+`--execute` to skip confirmation and execute in one step.  `da resume <run_id>`
+executes a planned run:
 
 ```
-$ da run assets/test.png "a lone figure on a neon street" --mock --review --run-id demo-review
+$ da run assets/test.png "a lone figure on a neon street" --mock --run-id demo-review
 run_id: demo-review
 === PLAN  run_id=demo-review ===
 arc: dramatic
@@ -76,20 +82,28 @@ shot_01  beat=establish  render_class=wide_environment  model=veo_3_1  dur=8s  c
   prompt: Wide establishing shot of a rain-slicked neon street at night; ...
 ...
 projected total cost: $8.08
-plan persisted. run `da resume demo-review` to execute.
+
+Plan ready — review the shots above, then run:
+  da resume demo-review --mock
 
 $ da resume demo-review --mock
 ...
 first-try yield: 100% | mean drift: 0.820 | total cost: $8.08 | failures: none
 ```
 
-## Arcs
+## Shot count and arcs
 
-Four named six-beat arcs shape the storyboard: **`dramatic`**,
-**`observational`**, **`reveal`**, **`mood-piece`**. Pick one with
-`--arc <name>`; when unset, the planner chooses one and announces its choice.
-Each beat carries a *soft* `render_lean` the planner may override — with the
-deviation explained in the shot's `model_reason`.
+By default DirectorAgent plans **16 shots** using free-form N-beat planning
+(override: `--shots N` or `NUM_SHOTS` env var). For exactly 6 shots the
+planner instead selects a named arc: **`dramatic`**, **`observational`**,
+**`reveal`**, or **`mood-piece`**. Pick one explicitly with `--arc <name>`;
+when unset the planner chooses and announces its choice. `--arc` is silently
+ignored for `--shots != 6`.
+
+Each arc beat carries a *soft* `render_lean` the planner may override — with
+the deviation explained in the shot's `model_reason`. Free-form beats follow
+a cycling lean pattern (opening: WIDE_ENVIRONMENT → COMPLEX_MOTION / FACE /
+ABSTRACT_FLUID cycle → closing: WIDE_ENVIRONMENT).
 
 ## Model routing (deterministic)
 
@@ -118,22 +132,21 @@ Wan 2.6 / 5s shot, quoted 13 credits by `get_cost` preflight, billed exactly
 13 credits, with the live response shapes captured and folded back into the
 adapter. Only works inside a Claude session.
 
-**(b) REST** — authenticated httpx against `platform.higgsfield.ai`
+**(b) REST** — authenticated httpx against `api.higgsfield.ai`
 (`Authorization: Key KEY_ID:KEY_SECRET`; set `HIGGSFIELD_KEY_ID` +
 `HIGGSFIELD_KEY_SECRET`). Runs anywhere — this is the deployable path. The
 transport normalizes REST's flat response envelope to the MCP shapes so the
 adapter never knows which transport it is on.
 
-> **Current status:** REST is wired to the **confirmed Cloud API contract**
-> (D2): submit is `POST /{model_id}`, e.g. `higgsfield-ai/dop/standard`. Note
-> the REST Cloud API is a **different Higgsfield product** than the MCP
-> connector — it exposes the DoP/Soul catalog (separate credit pool), not
-> Seedance/Kling/Veo/Wan; one render_class (COMPLEX_MOTION → DoP Standard) is
-> mapped as the demonstration and the rest are a documented config step. The
-> REST API has **no cost endpoint**, so REST-mode plan-review shows **static
-> estimates, not live credits** (actual credits reconcile post-submit;
-> `nsfw`/`failed` refund). Stub-tested against the recorded contract shapes;
-> the first paid REST submit is deploy-time. See the deploy-gated table in
+> **Current status (D2-v2a/D2-v2b/D5/D5b):** All four render_classes are mapped
+> to dedicated REST models — Seedance 2.0 (FACE), Kling 3.0 Std
+> (COMPLEX_MOTION), Seedance 2.5 (WIDE_ENVIRONMENT), Wan 2.6
+> (ABSTRACT_FLUID) — via `POST /{endpoint_id}`. Idempotency-Key header wired
+> (D2-v2b); crash-recovery uses idempotent re-submit. Cost preflight is
+> `POST /estimate/{endpoint_id}` → `{"usd":"<str>"}` — **fail-closed** (D5b):
+> no static fallback; estimate failure raises `CostPreviewUnavailableError`.
+> Stub-tested against the recorded contract shapes; the first paid REST submit
+> is deploy-time. See the deploy-gated table in
 > [docs/TECHNICAL_DOCUMENTATION.md](docs/TECHNICAL_DOCUMENTATION.md) §11.
 
 ## Drift scoring
@@ -186,10 +199,12 @@ Mock mode never imports torch.
 | `ANTHROPIC_API_KEY` / `OPENAI_API_KEY` / `GOOGLE_API_KEY` | Key for whichever vision provider you use (read by the provider SDKs) |
 | `HIGGSFIELD_KEY_ID` | REST transport key id (`Authorization: Key KEY_ID:KEY_SECRET`) |
 | `HIGGSFIELD_KEY_SECRET` | REST transport key secret |
-| `HIGGSFIELD_BASE_URL` | REST base URL (default `https://platform.higgsfield.ai`) |
+| `HIGGSFIELD_BASE_URL` | REST base URL (default `https://api.higgsfield.ai`) |
 | `HIGGSFIELD_API_KEY` | Legacy/dead — auth is the OAuth connector in agent mode, `KEY_ID:KEY_SECRET` in REST mode |
 | `MOCK_MODE` | `true` = full offline pipeline (same as `--mock`) |
 | `MAX_COST_USD` | Budget ceiling checked before fan-out (credits in real mode; the name is a known misnomer) |
+| `NUM_SHOTS` | Shots per plan (default `16`); `6` enables named-arc selection, any other value uses free-form beats |
+| `ASPECT_RATIO` | Output aspect ratio (default `16:9`); use `9:16` for vertical Reels/Shorts |
 | `STATE_DB_PATH` | SQLite state DB path (default `.directoragent/state.db`) |
 | `LOG_LEVEL` | Python log level (default `INFO`) |
 

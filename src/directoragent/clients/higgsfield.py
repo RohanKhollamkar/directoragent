@@ -13,7 +13,8 @@ live generation (P12.4, job 58c50606, wan2_6 @ 5s, 13 credits):
   - generate_video and job_display wrap the job in {"results":[{...}]}; the
     completed job carries its asset at results[0].results.rawUrl.
   - status vocabulary (observed live): pending -> in_progress -> completed.
-  - the API has NO idempotency key on submit (see reconcile()).
+  - MCP path has NO idempotency key; REST path (D2-v2b) uses Idempotency-Key
+    header (threaded through params["idem_key"]). See reconcile() for details.
   - there is NO camera-motion parameter: motion_preset is folded into the prompt
     text here, never sent as a generate_video parameter.
 
@@ -57,9 +58,6 @@ _START_IMAGE_ROLE: dict[str, str] = {
     "wan2_6": "image_references",   # Wan has no start_image role
     "veo3_1": "start_image",
 }
-
-# All four catalog models support 16:9 — a safe deterministic storyboard framing.
-_DEFAULT_ASPECT_RATIO = "16:9"
 
 # motion_preset -> prompt phrase. Motion is folded into the prompt; it is NEVER
 # a generate_video parameter (the API exposes no camera-motion enum).
@@ -129,9 +127,10 @@ _RETRY = retry(
 
 
 class HiggsfieldClient:
-    def __init__(self, api_key: str, call_tool: ToolCaller | None = None):
+    def __init__(self, api_key: str, call_tool: ToolCaller | None = None, aspect_ratio: str = "16:9"):
         self._api_key = api_key
         self._call_tool = call_tool                  # MCP transport seam (async)
+        self._aspect_ratio = aspect_ratio            # e.g. "9:16" for vertical
         self._media_cache: dict[str, str] = {}       # source path -> media_id
 
     # --- MCP / network call boundary (the retried seam) ---------------------
@@ -168,7 +167,7 @@ class HiggsfieldClient:
             "model": model_id,
             "prompt": self._prompt_with_motion(shot),
             "duration": int(shot.duration_s),
-            "aspect_ratio": _DEFAULT_ASPECT_RATIO,
+            "aspect_ratio": self._aspect_ratio,
         }
         if media_id is not None:
             params["medias"] = [{"value": media_id, "role": _START_IMAGE_ROLE[model_id]}]
@@ -219,19 +218,33 @@ class HiggsfieldClient:
         # handshake. submit() sends the same params PLUS the resolved media.
         params = self._generate_params(shot, media_id=None)
         params["get_cost"] = True
-        resp = await self._mcp("generate_video", params=params)
+        try:
+            resp = await self._mcp("generate_video", params=params)
+        except (
+            httpx.HTTPStatusError,
+            httpx.TimeoutException,
+            httpx.TransportError,
+        ) as exc:
+            raise HiggsfieldError(
+                "cost estimate unavailable (network error after retries); "
+                "refusing to gate spend on an approximation"
+            ) from exc
         cost = _first(resp, ("cost",))
         credits = _first(cost, ("credits_exact", "credits")) if cost else None
         if credits is None:
-            raise HiggsfieldError(f"no cost in get_cost response: {resp!r}")
+            raise HiggsfieldError(
+                "cost estimate unavailable: no cost in get_cost response — "
+                "refusing to gate spend on an approximation"
+            )
         return float(credits)
 
     async def submit(self, shot: Shot, idem_key: str) -> str:
         media_id = await self._resolve_media(shot.reference.source)
         params = self._generate_params(shot, media_id)
-        # idem_key is intentionally NOT sent — the API has no idempotency key.
-        # reconcile() recovers a crashed submission by re-deriving the content
-        # fingerprint from the persisted Shot, so nothing is recorded here.
+        # Thread idem_key through params for transport-specific use.
+        # REST: pops it and sends as Idempotency-Key header (D2-v2b crash-safety).
+        # MCP tools: ignore unknown params silently — the agent path is unaffected.
+        params["idem_key"] = idem_key
         resp = await self._mcp("generate_video", params=params)
         # Confirmed live at P12.4: {"results": [{"id": <job uuid>, "status":
         # "pending", "model": ..., "params": {...}}]}.

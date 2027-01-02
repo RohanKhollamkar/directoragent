@@ -1,51 +1,78 @@
-"""REST transport for the Higgsfield adapter (STEP 12.5, corrected at D2).
+"""REST transport for the Higgsfield adapter (D2-v2b / D5 / D5b).
 
-An authenticated httpx call_tool seam that lets HiggsfieldClient run OUTSIDE a
-Claude session (deployable path). It is ADDITIVE: the agent-mediated transport
-(the Claude connector invoking mcp__Higgsfield__* in-session, proven at P12.4)
-is untouched. Both satisfy the same `call_tool(tool, **params) -> dict`
-contract; pipeline.py picks one by config.
+Revised against the expanded Higgsfield Cloud API: four real models on
+api.higgsfield.ai, each mapped to a specific render_class with its own
+request body shape. The DoP placeholder from D2 is retired.
 
-Contract confirmed at D2 against the Higgsfield Cloud API docs + the DoP
-Standard reference (the P12.5 version was built against SDK-derived guesses):
-  - base https://platform.higgsfield.ai, auth `Authorization: Key KEY_ID:KEY_SECRET`
-  - submit POST /{model_id} — the model id IS the path
-    (e.g. higgsfield-ai/dop/standard); response
-    {"status":"queued","request_id":<uuid>,"status_url":..,"cancel_url":..}
+Contract (D2-v2b — adds Idempotency-Key header support; D5/D5b — real cost
+preflight, fail-closed):
+  - base https://api.higgsfield.ai, auth `Authorization: Key KEY_ID:KEY_SECRET`
+  - submit  POST /{endpoint_id} — the endpoint IS the path;
+    Idempotency-Key header (1–255 visible ASCII, no whitespace; UUID recommended)
+    causes the API to deduplicate: a re-submit with the same key returns the
+    original request_id, no double charge.  Reusing the key with DIFFERENT body
+    parameters returns 422.  No fixed expiry; request data retained 7 days
+    (expires_after default 604800 s).  Intended for retrying on timeout/5xx.
   - poll   GET  /requests/{request_id}/status
   - cancel POST /requests/{request_id}/cancel
-  - completed response is FLAT: {"status":"completed","request_id":..,
-    "images":[{"url":..}],"video":{"url":..}} — video asset at video.url,
-    NOT the MCP results[0].results.rawUrl
+  - estimate POST /estimate/{endpoint_id} — same body as submit (sans image)
+    → {"usd": "<string dollar amount>"}.  No-spend; the ONLY cost preflight
+    source over REST (D5b — FAIL-CLOSED: no static fallback; no spend without
+    a real quote).  Transient errors (5xx/timeout) are retried by the adapter's
+    tenacity before the error surfaces.  Structural failures (missing/bad usd
+    field) raise HiggsfieldError immediately.
+  - completed FLAT response: {"status":"completed","request_id":..,
+    "video":{"url":..}} — video asset at video.url (unchanged from D2)
   - status vocabulary: queued|in_progress (running), completed (succeeded),
-    nsfw|failed (failed; BOTH refund credits)
+    nsfw|failed (failed; BOTH refund credits — zero cost on these terminals).
   - upload POST /files/generate-upload-url {content_type}
     -> {upload_url, public_url}, PUT the bytes, then the public_url is the
-    generation input (image_url)
-  - NO cost endpoint exists (submit/status/cancel only — confirmed), and no
-    generations-list endpoint either.
+    generation input.
 
-TWO CATALOGS, one seam: the MCP connector exposes the Seedance/Kling/Veo/Wan
-catalog; the REST Cloud API exposes a DIFFERENT product line (DoP/Soul) with a
-separate credit pool (MCP plus-plan credits vs cloud.higgsfield.ai API
-credits). REST_MODEL_CATALOG below maps the pipeline's render_classes onto the
-REST catalog; D2 wires one model (DoP Standard) as the demonstration — mapping
-the remaining render_classes to REST models is a documented config step.
+COST RECONCILIATION (D5): The status endpoint is the authoritative per-request
+cost figure.  nsfw / failed / canceled / cancelled terminals are auto-refunded
+(zero actual cost); the normalized job entry carries cost_usd=0.0 for those.
+Do NOT use /models/usage for reconciliation (docs warn it lags and is not a
+billing record).
+
+SPEND GATE GUARANTEE (D5b): there is NO static cost fallback in the REST path.
+A cost estimate failure (network/shape/parse) raises HiggsfieldError and
+surfaces as CostPreviewUnavailableError at the pipeline level.  The plan-review
+and executor always see a real quote or a clean error — never a fabricated
+approximation.
+
+FOUR REST MODELS — one per render_class (D2-v2a confirmed schemas):
+  FACE           → Seedance 2.0  bytedance/seedance-2.0/reference-to-video
+                   body: {image_urls:[url], prompt, duration(4-15), resolution,
+                           aspect_ratio, generate_audio:false}
+  COMPLEX_MOTION → Kling 3.0 Std kling-video/v3.0/std/image-to-video
+                   body: {image_url:str, prompt, duration(3-15), sound:"off",
+                           cfg_scale:0.5}
+  WIDE_ENVIRONMENT→ Seedance 2.5 bytedance/seedance-2.5/reference-to-video
+                   body: {image_urls:[url], prompt, duration(4-30), resolution,
+                           aspect_ratio, bitrate_mode:"high", generate_audio:false}
+                   NOTE: planner clamps duration to Veo's {4,6,8} — valid
+                   subset of [4,30]; the REST model supports a wider range.
+  ABSTRACT_FLUID → Wan 2.6       wan/v2.6/image-to-video
+                   body: {image_url:str, prompt, duration:{5,10,15}, resolution}
+                   NOTE: planner snaps duration to {5,10,15} via
+                   clamp_duration(WAN_2_6), so it arrives already snapped.
+
+TWO CATALOGS, one seam: the MCP connector still exposes a different set
+(Seedance/Kling/Veo/Wan via the MCP plus-plan); the REST Cloud API exposes
+the models above with a separate credit pool. The two catalogs overlap
+(Seedance/Kling/Wan appear in both) but are reached through different
+endpoints and have different credit pools.
 
 The adapter (clients/higgsfield.py) was written against the MCP wire shapes
-(P12.4). To keep it shape-stable across transports, ALL REST->MCP normalization
-lives HERE — the adapter never learns it is talking to REST.
+(P12.4). To keep it shape-stable across transports, ALL REST->MCP
+normalization lives HERE — the adapter never learns it is talking to REST.
 
-RESOLVED(P12.5-live #1): real submit endpoint is POST /{model_id} — the
-/v2/generate placeholder is gone.
-RESOLVED(P12.5-live #2): no REST cost endpoint exists, so get_cost preflight
-degrades to the static COST_PER_SECOND estimate (routing.py); actual credits
-reconcile post-submit from the terminal status (nsfw/failed refund, so only a
-`completed` job costs). Live smoke (first paid REST submit) remains deploy-time:
-the sandbox egress proxy blocks platform.higgsfield.ai, so everything here is
-stub-tested against the recorded shapes above.
+NO live call: api.higgsfield.ai is blocked by the sandbox egress proxy;
+all tests stub httpx.AsyncClient.request against the recorded D2-v2a shapes.
 """
 
+import hashlib
 import logging
 import mimetypes
 from collections.abc import Callable
@@ -54,86 +81,170 @@ from typing import Any, NamedTuple
 import httpx
 
 from directoragent.clients.higgsfield import MODEL_CATALOG_ID, HiggsfieldError
-from directoragent.routing import ROUTING, estimate_cost
+from directoragent.routing import ROUTING
 from directoragent.schema import Model, RenderClass
 
 log = logging.getLogger(__name__)
 
-# tool -> (method, path template) for the tools backed by a real HTTP endpoint.
-# {model_id}/{id} are filled per call. Tools that are REST no-ops
-# (media_import_url, media_confirm) or absent from the REST API
-# (show_generations, models_explore) are handled explicitly in __call__.
+
+def rest_idem_key(run_id: str, shot_id: str, attempt_number: int) -> str:
+    """Deterministic idempotency key for (run_id, shot_id, attempt_number).
+
+    Derivation: SHA-256 of the canonical UTF-8 string
+    "{run_id}:{shot_id}:{attempt_number}", formatted as a UUID-shaped hex
+    string (8-4-4-4-12, 36 chars total).
+
+    Key format rule (confirmed from Higgsfield docs): 1–255 visible ASCII
+    characters, no whitespace; UUID recommended. The 36-char UUID-shaped hex
+    produced here satisfies this constraint.
+
+    IMPORTANT — reusing a key with DIFFERENT parameters returns HTTP 422.
+    This is why the key is bound to (run_id, shot_id, attempt_number): every
+    quality-retry attempt gets a different attempt_number → a different key →
+    no cross-attempt deduplication conflict.
+
+    Validity / expiry: the Higgsfield docs do NOT publish a fixed expiry for
+    the idempotency key itself. The key is intended for retrying an ambiguous
+    timeout, network failure, or 5xx — i.e., hold the key stable until the
+    initial response is received. Request DATA is retained for 7 days
+    (expires_after default 604800 s); the deduplication window is within that
+    envelope. For crash-recovery the key is stored in the DB before submit, so
+    it is always available on resume regardless of process restart.
+
+    The same triple always produces the same key across process restarts,
+    because the inputs are all persisted (run_id and shot_id are DB primary
+    keys; attempt_number is the quality-retry counter stored on the Attempt
+    row).
+    """
+    raw = f"{run_id}:{shot_id}:{attempt_number}".encode()
+    h = hashlib.sha256(raw).hexdigest()  # 64 lowercase hex chars
+    # UUID-shaped: 8-4-4-4-12 (first 32 hex chars of the digest used)
+    return f"{h[:8]}-{h[8:12]}-{h[12:16]}-{h[16:20]}-{h[20:32]}"
+
+
+# tool -> (method, path template). {endpoint_id}/{id} filled per call.
 _ROUTES: dict[str, tuple[str, str]] = {
-    "generate_video": ("POST", "/{model_id}"),          # model id IS the path
+    "generate_video": ("POST", "/{endpoint_id}"),
+    "estimate": ("POST", "/estimate/{endpoint_id}"),
     "job_display": ("GET", "/requests/{id}/status"),
     "cancel": ("POST", "/requests/{id}/cancel"),
     "media_upload": ("POST", "/files/generate-upload-url"),
 }
 
 
-def _dop_standard_body(mcp_params: dict) -> dict:
-    """MCP-shaped generate params -> the confirmed DoP Standard request body.
+def _image_url_from_params(params: dict) -> str | None:
+    """Extract the reference image URL from MCP-shaped generate params.
 
-    DoP takes NO duration and NO aspect_ratio; the start image is a public URL
-    in image_url (over REST, media_import_url passes URLs through and
-    media_upload yields a public_url, so medias[0].value is always a URL here).
-
-    `motions` is a REAL DoP parameter — unlike the MCP path, where motion has
-    no parameter and is folded into the prompt text. Wired as null for now (the
-    folded prompt phrase still carries the intent).
-    TODO(D3-motions): map motion_preset -> a DoP motion value from
-    GET /v1/motions once the catalog is fetched.
+    The adapter's _generate_params writes medias[0]["value"] as the media_id,
+    which over REST is always a public URL (media_import_url passthrough or
+    _upload_local's public_url).
     """
-    medias = mcp_params.get("medias") or []
-    image_url = medias[0].get("value") if medias else None
+    medias = params.get("medias") or []
+    return medias[0].get("value") if medias else None
+
+
+def _seedance_20_body(params: dict) -> dict:
+    """Seedance 2.0 (FACE) — bytedance/seedance-2.0/reference-to-video.
+
+    image_urls is an ARRAY; duration clamp [4,15] applied by the planner.
+    """
     return {
-        "seed": None,
-        "prompt": mcp_params.get("prompt"),
-        "motions": None,
-        "image_url": image_url,
-        "enhance_prompt": True,
+        "image_urls": [_image_url_from_params(params)],
+        "prompt": params.get("prompt"),
+        "duration": int(params.get("duration") or 5),
+        "resolution": "720p",
+        "aspect_ratio": params.get("aspect_ratio", "16:9"),
+        "generate_audio": False,
+    }
+
+
+def _kling_30_body(params: dict) -> dict:
+    """Kling 3.0 Std (COMPLEX_MOTION) — kling-video/v3.0/std/image-to-video.
+
+    image_url is a STRING; duration clamp [3,15] applied by the planner.
+    """
+    return {
+        "image_url": _image_url_from_params(params),
+        "prompt": params.get("prompt"),
+        "duration": int(params.get("duration") or 5),
+        "sound": "off",
+        "cfg_scale": 0.5,
+    }
+
+
+def _seedance_25_body(params: dict) -> dict:
+    """Seedance 2.5 (WIDE_ENVIRONMENT) — bytedance/seedance-2.5/reference-to-video.
+
+    image_urls is an ARRAY; duration range [4,30]. The planner uses Veo 3.1's
+    allowed set {4,6,8} for WIDE_ENVIRONMENT shots — a valid subset of [4,30].
+    """
+    return {
+        "image_urls": [_image_url_from_params(params)],
+        "prompt": params.get("prompt"),
+        "duration": int(params.get("duration") or 6),
+        "resolution": "720p",
+        "aspect_ratio": params.get("aspect_ratio", "16:9"),
+        "bitrate_mode": "high",
+        "generate_audio": False,
+    }
+
+
+def _wan_26_body(params: dict) -> dict:
+    """Wan 2.6 (ABSTRACT_FLUID) — wan/v2.6/image-to-video.
+
+    image_url is a STRING; duration must be one of {5,10,15}. The planner
+    snaps it via clamp_duration(WAN_2_6), so it arrives already snapped.
+    """
+    return {
+        "image_url": _image_url_from_params(params),
+        "prompt": params.get("prompt"),
+        "duration": int(params.get("duration") or 5),
+        "resolution": "720p",
     }
 
 
 class RestModel(NamedTuple):
-    model_id: str                          # the submit path, POST /{model_id}
-    build_body: Callable[[dict], dict]     # MCP params -> REST request body
+    endpoint_id: str                        # the submit path, POST /{endpoint_id}
+    build_body: Callable[[dict], dict]      # MCP params -> REST request body
 
 
-# render_class -> REST Cloud model. The REST catalog (DoP/Soul) is a different
-# product than the MCP catalog, so this is a SEPARATE mapping from ROUTING, not
-# a re-route: the planner already routed the shot (invariant #3 intact — the
-# routing function is never called here); this only translates the
-# already-routed shot into the REST product namespace. D2 maps
-# COMPLEX_MOTION -> DoP Standard: DoP
-# ("Director of Photography") is the cinematic image->video model whose
-# signature capability is real camera-motion control (the `motions` parameter),
-# matching COMPLEX_MOTION's routing intent. Mapping the other three
-# render_classes to REST models is a documented config step.
 REST_MODEL_CATALOG: dict[RenderClass, RestModel] = {
+    RenderClass.FACE: RestModel(
+        endpoint_id="bytedance/seedance-2.0/reference-to-video",
+        build_body=_seedance_20_body,
+    ),
     RenderClass.COMPLEX_MOTION: RestModel(
-        model_id="higgsfield-ai/dop/standard",
-        build_body=_dop_standard_body,
+        endpoint_id="kling-video/v3.0/std/image-to-video",
+        build_body=_kling_30_body,
+    ),
+    RenderClass.WIDE_ENVIRONMENT: RestModel(
+        endpoint_id="bytedance/seedance-2.5/reference-to-video",
+        build_body=_seedance_25_body,
+    ),
+    RenderClass.ABSTRACT_FLUID: RestModel(
+        endpoint_id="wan/v2.6/image-to-video",
+        build_body=_wan_26_body,
     ),
 }
 
-# The transport receives MCP catalog ids (the adapter's _generate_params sets
-# params["model"] from MODEL_CATALOG_ID). Invert the two frozen tables to get
-# back to the render_class / Model the id came from. Pure data reads of the
-# ROUTING table — the routing function itself is never called (invariant #3).
+# REST-specific cost projection (USD per second of generated video).
+# CONFIRMED from published pricing (D2-v2a):
+#   Kling 3.0 Std: $0.112/s
+#   Seedance 2.5:  $0.0738/s
+# UNCONFIRMED — routing.py placeholder used; calibrate before trusting --max-cost:
+#   Seedance 2.0:  $0.10/s  (routing.py Model.SEEDANCE_2 placeholder)
+#   Wan 2.6:       $0.08/s  (routing.py Model.WAN_2_6 placeholder)
+# MCP catalog id -> render_class / Model: pure data reads of frozen tables
+# so the routing FUNCTION is never called (invariant #3).
 _MCP_ID_TO_RENDER_CLASS: dict[str, RenderClass] = {
     MODEL_CATALOG_ID[model]: rc for rc, (model, _reason) in ROUTING.items()
 }
 _MCP_ID_TO_MODEL: dict[str, Model] = {v: k for k, v in MODEL_CATALOG_ID.items()}
 
-# REST status -> the vocabulary the adapter's poll() sets know (higgsfield.py
-# _SUCCEEDED/_FAILED/_RUNNING). Confirmed vocabulary: queued/in_progress ->
-# running, completed -> succeeded, nsfw/failed -> failed (both REFUND credits).
-# Only strings the adapter would NOT recognize are remapped (queued/in_progress/
-# completed/failed pass through); crucially `nsfw` is terminal-failure in REST
-# but not in the adapter's _FAILED set, so without this it would hit the
-# defensive unknown->running branch and poll forever. `canceled` (the cancel
-# endpoint's terminal state) folds to failed too.
+# REST status -> adapter vocabulary.
+# nsfw/canceled/cancelled are REST-specific terminals not in the MCP _FAILED set;
+# without this remapping they'd hit the defensive unknown->running branch and poll
+# forever. `canceled` (cancel endpoint terminal) also folds to failed.
 _STATUS_MAP: dict[str, str] = {
     "nsfw": "failed",
     "canceled": "failed",
@@ -145,15 +256,15 @@ class HiggsfieldRestTransport:
     """Async `call_tool` callable backed by the Higgsfield Cloud REST API.
 
     Inject as HiggsfieldClient(api_key, call_tool=HiggsfieldRestTransport(...)).
-    Raises httpx.HTTPStatusError UNSWALLOWED on 4xx/5xx so the adapter's tenacity
-    classifier keeps working (5xx/timeout retried in-adapter, 4xx immediate).
+    Raises httpx.HTTPStatusError UNSWALLOWED on 4xx/5xx so the adapter's
+    tenacity classifier keeps working (5xx/timeout retried, 4xx immediate).
     """
 
     def __init__(
         self,
         key_id: str,
         key_secret: str,
-        base_url: str = "https://platform.higgsfield.ai",
+        base_url: str = "https://api.higgsfield.ai",
     ):
         if not key_id or not key_secret:
             raise HiggsfieldError(
@@ -189,20 +300,28 @@ class HiggsfieldRestTransport:
             return self._media_import_url(params)
         if tool == "media_confirm":
             return self._media_confirm(params)
-        if tool in ("show_generations", "models_explore"):
-            # Confirmed at D2: the REST API is submit/status/cancel only —
-            # there is no generations-list or model-catalog endpoint, so
-            # reconcile()/discovery are MCP-transport-only capabilities.
+        if tool == "show_generations":
+            # The REST API has no generations-list endpoint; return empty so
+            # the adapter's fingerprint reconcile finds zero matches and
+            # returns None.  This is intentional: REST crash-recovery does NOT
+            # use history lookup.  The executor receives None, re-submits with
+            # the same persisted idem_key, and the Idempotency-Key header causes
+            # the API to deduplicate — returning the original request_id with no
+            # double charge.  MCP transport still uses fingerprint reconcile;
+            # both paths recover correctly behind the same Protocol signature.
+            return {"results": []}
+        if tool == "models_explore":
             raise HiggsfieldError(
-                f"no REST route for tool {tool!r} — the Cloud API exposes only "
-                "submit/status/cancel (confirmed D2); reconcile and catalog "
-                "discovery need the agent-mediated MCP transport"
+                f"no REST route for tool {tool!r} — catalog discovery needs the "
+                "agent-mediated MCP transport"
             )
         raise HiggsfieldError(f"no REST route for tool {tool!r}")
 
     # --- HTTP boundary ------------------------------------------------------
-    async def _request(self, method: str, path: str, *, json: Any = None) -> Any:
-        resp = await self._client.request(method, path, json=json)
+    async def _request(
+        self, method: str, path: str, *, json: Any = None, extra_headers: dict | None = None
+    ) -> Any:
+        resp = await self._client.request(method, path, json=json, headers=extra_headers)
         resp.raise_for_status()  # 4xx/5xx -> httpx.HTTPStatusError, unswallowed
         return resp.json()
 
@@ -210,12 +329,16 @@ class HiggsfieldRestTransport:
     async def _generate_video(self, params: dict) -> dict:
         body = dict(params.get("params") or {})
         mcp_model_id = body.get("model")
+        # idem_key is threaded through by the adapter's submit(); REST reads it
+        # as the Idempotency-Key header; MCP tools ignore the unknown field.
+        idem_key: str | None = body.pop("idem_key", None)
         if body.pop("get_cost", False):
-            return self._static_cost(mcp_model_id, body)
+            return await self._estimate_cost(mcp_model_id, body)
         rest_model = self._rest_model_for(mcp_model_id)
         method, tmpl = _ROUTES["generate_video"]
-        path = tmpl.format(model_id=rest_model.model_id)
-        rest = await self._request(method, path, json=rest_model.build_body(body))
+        path = tmpl.format(endpoint_id=rest_model.endpoint_id)
+        extra_headers = {"Idempotency-Key": idem_key} if idem_key else None
+        rest = await self._request(method, path, json=rest_model.build_body(body), extra_headers=extra_headers)
         return self._normalize_job(rest)
 
     def _rest_model_for(self, mcp_model_id: str | None) -> RestModel:
@@ -225,29 +348,59 @@ class HiggsfieldRestTransport:
                 f"unknown MCP catalog model id {mcp_model_id!r} — cannot map "
                 "to a REST model"
             )
-        rest_model = REST_MODEL_CATALOG.get(render_class)
-        if rest_model is None:
-            raise HiggsfieldError(
-                f"render_class {render_class.value} has no REST model mapping "
-                "— REST exposes DoP/Soul, not the MCP catalog; see docs"
-            )
-        return rest_model
+        return REST_MODEL_CATALOG[render_class]
 
-    def _static_cost(self, mcp_model_id: str | None, body: dict) -> dict:
-        # RESOLVED(P12.5-live #2): the REST API has NO cost endpoint (confirmed
-        # — only submit/status/cancel), so the preflight degrades to the static
-        # COST_PER_SECOND estimate (placeholder cost-units, per CLAUDE.md).
-        # Actual credits reconcile post-submit from the terminal status:
-        # nsfw/failed REFUND, so only a completed job costs. No network call.
-        model = _MCP_ID_TO_MODEL.get(mcp_model_id or "")
-        if model is None:
+    async def _estimate_cost(self, mcp_model_id: str | None, mcp_params: dict) -> dict:
+        """Real cost preflight via POST /estimate/{endpoint_id} (D5/D5b).
+
+        FAIL-CLOSED (D5b): there is NO static fallback.  If the call fails or
+        returns an unexpected shape, this method raises HiggsfieldError with a
+        clear "refusing to gate spend" message.  The caller must NOT proceed to
+        spend without a real quote.
+
+        Transient errors (5xx/timeout) propagate as HTTPStatusError so the
+        adapter's tenacity can retry them.  Structural errors (missing or
+        unparseable 'usd' field) raise HiggsfieldError immediately — those are
+        not transient and should not be retried.
+        """
+        render_class = _MCP_ID_TO_RENDER_CLASS.get(mcp_model_id or "")
+        if render_class is None:
             raise HiggsfieldError(
-                f"unknown MCP catalog model id {mcp_model_id!r} — cannot "
-                "estimate cost"
+                f"cost estimate unavailable: unknown MCP catalog model id "
+                f"{mcp_model_id!r} — refusing to gate spend on an approximation"
             )
-        est = estimate_cost(model, float(body.get("duration") or 0))
-        # Same shape the adapter's preflight_cost parses on the MCP path.
-        return {"cost": {"credits": est, "credits_exact": est}}
+        rest_model = REST_MODEL_CATALOG[render_class]
+        # Build the model body and strip null image fields; cost is not
+        # image-dependent (confirmed: MCP get_cost works without media).
+        raw_body = rest_model.build_body(mcp_params)
+        estimate_body = {
+            k: v for k, v in raw_body.items()
+            if v is not None and v != [None]
+        }
+        method, tmpl = _ROUTES["estimate"]
+        path = tmpl.format(endpoint_id=rest_model.endpoint_id)
+        # HTTPStatusError (5xx/4xx) propagates here so the adapter's tenacity
+        # retries transients.  After all retries are exhausted, preflight_cost()
+        # in the adapter catches the HTTPStatusError and raises HiggsfieldError.
+        resp = await self._request(method, path, json=estimate_body)
+        usd_str = resp.get("usd")
+        if usd_str is None:
+            raise HiggsfieldError(
+                f"cost estimate unavailable: /estimate/{rest_model.endpoint_id} "
+                f"returned no 'usd' field — refusing to gate spend on an "
+                f"approximation (response: {resp!r})"
+            )
+        try:
+            usd = float(usd_str)
+        except (TypeError, ValueError) as exc:
+            raise HiggsfieldError(
+                f"cost estimate unavailable: /estimate/{rest_model.endpoint_id} "
+                f"returned unparseable usd value {usd_str!r} — refusing to gate "
+                f"spend on an approximation"
+            ) from exc
+        # Return in the same {"cost":{"credits":N,...}} shape the adapter reads,
+        # with the USD value stored there (REST cost unit is USD, not credits).
+        return {"cost": {"credits": usd, "credits_exact": usd}}
 
     async def _job_display(self, params: dict) -> dict:
         job_id = params["id"]
@@ -269,8 +422,8 @@ class HiggsfieldRestTransport:
         rest = await self._request(method, path, json={"content_type": content_type})
         # REST returns {upload_url, public_url} — no media_id and no confirm
         # step. After the adapter PUTs the bytes, the public_url IS the
-        # generation input (it flows through medias[].value into the REST
-        # body's image_url), so it stands in for the adapter's media_id.
+        # generation input (it flows through medias[].value into the REST body
+        # as image_url/image_urls), so it stands in for the adapter's media_id.
         # Normalize to the MCP "uploads" shape the adapter's _upload_local
         # parses (CLAUDE.md P12.4).
         upload_url = rest.get("upload_url")
@@ -292,28 +445,28 @@ class HiggsfieldRestTransport:
 
     def _media_import_url(self, params: dict) -> dict:
         # REST has no import step: a public URL goes straight into the request
-        # body's image_url (via medias[].value). Normalize to the MCP
-        # media_import_url shape (media_id key) with the URL standing in as the
-        # reference id — no network call.
+        # body's image_url / image_urls. Normalize to the MCP media_import_url
+        # shape (media_id key) with the URL as the reference id — no network call.
         url = params["url"]
         return {"media_id": url, "type": params.get("type", "image"), "source_url": url}
 
     def _media_confirm(self, params: dict) -> dict:
         # REST upload (PUT to the presigned url) needs no confirm step.
         # No-op that echoes the id for shape stability.
-        media_id = params.get("media_id")
-        return {"media_id": media_id, "status": "confirmed"}
+        return {"media_id": params.get("media_id"), "status": "confirmed"}
 
     # --- envelope normalization (the heart of transport-shape-stability) ----
     def _normalize_job(self, rest: Any, fallback_id: str | None = None) -> dict:
-        """Flat REST response -> the MCP {"results":[{...}]} envelope the
-        adapter unwraps via _job_entry(). Confirmed flat shapes (D2):
-        submit -> {"status":"queued","request_id":..,"status_url":..,
-        "cancel_url":..}; completed poll -> {"status":"completed",
-        "request_id":..,"images":[{"url":..}],"video":{"url":..}}. Status comes
-        from top-level `status` (remapped to the adapter's vocab); the asset
-        URL from video.url (falling back to images[0].url for image models)
-        goes to results[0].results.rawUrl."""
+        """Flat REST response -> the {"results":[{...}]} envelope the adapter
+        expects (via _job_entry()). Status remapped via _STATUS_MAP; asset URL
+        from video.url (falling back to images[0].url) goes to
+        results[0].results.rawUrl (the shape adapter.fetch_result reads).
+
+        Cost reconciliation (D5): terminal failed/nsfw/canceled statuses are
+        auto-refunded by Higgsfield — zero actual cost.  The normalized entry
+        carries cost_usd=0.0 for those terminals so the executor can reconcile
+        after polling.  The status endpoint is the authoritative cost source.
+        """
         if not isinstance(rest, dict):
             raise HiggsfieldError(f"unexpected REST job response: {rest!r}")
         raw_status = str(rest.get("status", "") or "").strip().lower()
@@ -329,7 +482,21 @@ class HiggsfieldRestTransport:
         elif isinstance(images, list) and images and isinstance(images[0], dict):
             url = images[0].get("url")
         if url:
-            # Adapter's fetch_result reads results[0].results.rawUrl (a dict).
             entry["results"] = {"rawUrl": url}
+
+        # Cost reconciliation: failed/nsfw/canceled terminals are auto-refunded
+        # (zero actual cost).  Pass through cost from the status response when
+        # present (field name TBD by the live API; included when the response
+        # carries it).  Completed with no cost field: executor uses preflight.
+        _terminal_zero_cost = {"failed", "nsfw", "canceled", "cancelled"}
+        if status in _terminal_zero_cost:
+            entry["cost_usd"] = 0.0
+        else:
+            raw_cost = rest.get("cost_usd") or rest.get("credits")
+            if raw_cost is not None:
+                try:
+                    entry["cost_usd"] = float(raw_cost)
+                except (TypeError, ValueError):
+                    pass
 
         return {"results": [entry]}

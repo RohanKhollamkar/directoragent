@@ -34,7 +34,7 @@ class Settings(BaseSettings):
     higgsfield_api_key: str | None = None  # legacy/agent-mediated; dead over REST
     higgsfield_key_id: str = ""
     higgsfield_key_secret: str = ""
-    higgsfield_base_url: str = "https://platform.higgsfield.ai"
+    higgsfield_base_url: str = "https://api.higgsfield.ai"
 
     # Run mode / safety rails
     mock_mode: bool = False
@@ -42,6 +42,14 @@ class Settings(BaseSettings):
 
     # State store
     state_db_path: str = ".directoragent/state.db"
+
+    # Output framing: passed to Higgsfield API for all shots in this run.
+    # Use "9:16" for vertical/portrait (Reels, Shorts); "16:9" for landscape.
+    aspect_ratio: str = "16:9"
+
+    # Shots per plan. 6 uses a named 6-beat arc from arcs.py; any other value
+    # uses free-form N-beat planning (arc selection skipped).
+    num_shots: int = 16
 
     # Logging
     log_level: str = "INFO"

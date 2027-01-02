@@ -15,14 +15,18 @@ from pydantic import ValidationError
 from directoragent import pipeline
 from directoragent.config import Settings
 from directoragent.phases.arcs import ARC_LIBRARY
-from directoragent.pipeline import CostCeilingError
+from directoragent.pipeline import CostCeilingError, CostPreviewUnavailableError
 from directoragent.state.sqlite_store import SqliteStateStore
 
-app = typer.Typer(help="DirectorAgent — one photo + scene -> 6-shot storyboard.")
+app = typer.Typer(help="DirectorAgent — one photo + scene -> N-shot storyboard.")
 
 
 def _build_settings(
-    mock: bool, max_cost: Optional[float], provider: Optional[str]
+    mock: bool,
+    max_cost: Optional[float],
+    provider: Optional[str],
+    num_shots: Optional[int] = None,
+    aspect_ratio: Optional[str] = None,
 ) -> Settings:
     overrides: dict = {}
     if mock:
@@ -31,6 +35,10 @@ def _build_settings(
         overrides["max_cost_usd"] = max_cost
     if provider is not None:
         overrides["vision_provider"] = provider
+    if num_shots is not None:
+        overrides["num_shots"] = num_shots
+    if aspect_ratio is not None:
+        overrides["aspect_ratio"] = aspect_ratio
     try:
         return Settings(**overrides)
     except ValidationError as e:
@@ -59,39 +67,62 @@ def run(
     photo: str = typer.Argument(..., help="Path to the source photo."),
     description: str = typer.Argument(..., help="Scene description."),
     mock: bool = typer.Option(False, "--mock", help="Run fully offline with mocks."),
-    max_cost: Optional[float] = typer.Option(None, "--max-cost", help="USD ceiling."),
+    max_cost: Optional[float] = typer.Option(
+        None, "--max-cost", help="Budget ceiling (credits in real mode, cost-units in mock)."
+    ),
     provider: Optional[str] = typer.Option(
         None, "--provider", help="openai | anthropic | gemini"
     ),
     arc: Optional[str] = typer.Option(
-        None, "--arc", help="dramatic | observational | reveal | mood-piece"
+        None, "--arc", help="dramatic | observational | reveal | mood-piece (6-shot runs only)"
     ),
-    review: bool = typer.Option(
-        False, "--review", help="Plan only; print the plan and stop before spend."
+    execute: bool = typer.Option(
+        False, "--execute",
+        help="Skip plan review and execute immediately (default: stop after planning for review)."
     ),
+    review: bool = typer.Option(False, "--review", hidden=True),  # backward-compat no-op
     run_id: Optional[str] = typer.Option(None, "--run-id", help="Reuse/resume this id."),
+    shots: Optional[int] = typer.Option(
+        None, "--shots",
+        help="Number of shots to plan (default 16; != 6 uses free-form beats, skips --arc)."
+    ),
+    aspect_ratio: Optional[str] = typer.Option(
+        None, "--aspect-ratio",
+        help='Output aspect ratio, e.g. "9:16" for vertical Reels/Shorts (default "16:9").'
+    ),
 ) -> None:
     if arc is not None and arc not in ARC_LIBRARY:
         typer.echo(
             f"unknown arc {arc!r}; choose from: {', '.join(ARC_LIBRARY)}", err=True
         )
         raise typer.Exit(code=2)
+    if shots is not None and shots < 1:
+        typer.echo("--shots must be >= 1", err=True)
+        raise typer.Exit(code=2)
+    if arc is not None and shots is not None and shots != 6:
+        typer.echo(
+            f"note: --arc is only used for 6-shot runs; ignoring --arc={arc!r} for {shots}-shot free-form plan",
+            err=True,
+        )
 
-    settings = _build_settings(mock, max_cost, provider)
+    settings = _build_settings(mock, max_cost, provider, num_shots=shots, aspect_ratio=aspect_ratio)
     rid = run_id or uuid.uuid4().hex
     typer.echo(f"run_id: {rid}")  # printed immediately so it's recoverable
 
+    plan_only = not execute  # review is the default; --execute skips it
     try:
         asyncio.run(
-            pipeline.run(photo, description, rid, settings, arc_name=arc, plan_only=review)
+            pipeline.run(photo, description, rid, settings, arc_name=arc, plan_only=plan_only)
         )
-    except CostCeilingError as e:
+    except (CostCeilingError, CostPreviewUnavailableError) as e:
         typer.echo(f"ERROR: {e}", err=True)
         raise typer.Exit(code=1)
 
-    if review:
+    if plan_only:
+        mock_flag = " --mock" if mock else ""
         typer.echo(
-            f"\nPlan ready — review above, then run `da resume {rid}` to generate."
+            f"\nPlan ready — review the shots above, then run:\n"
+            f"  da resume {rid}{mock_flag}"
         )
 
 
@@ -99,16 +130,20 @@ def run(
 def resume(
     run_id: str = typer.Argument(..., help="The run to resume."),
     mock: bool = typer.Option(False, "--mock", help="Run fully offline with mocks."),
-    max_cost: Optional[float] = typer.Option(None, "--max-cost", help="USD ceiling."),
+    max_cost: Optional[float] = typer.Option(None, "--max-cost", help="Budget ceiling."),
+    aspect_ratio: Optional[str] = typer.Option(
+        None, "--aspect-ratio",
+        help='Aspect ratio used at plan time — must match original run (default "16:9").'
+    ),
 ) -> None:
-    settings = _build_settings(mock, max_cost, None)
+    settings = _build_settings(mock, max_cost, None, aspect_ratio=aspect_ratio)
     if asyncio.run(_load(run_id, settings)) is None:
         typer.echo(f"no such run: {run_id}", err=True)
         raise typer.Exit(code=1)
     # Same code path as run: pipeline loads the persisted plan and executes.
     try:
         asyncio.run(pipeline.run("", "", run_id, settings))
-    except CostCeilingError as e:
+    except (CostCeilingError, CostPreviewUnavailableError) as e:
         typer.echo(f"ERROR: {e}", err=True)
         raise typer.Exit(code=1)
 

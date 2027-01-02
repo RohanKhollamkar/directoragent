@@ -63,3 +63,33 @@ DEFAULT_ARC = "dramatic"
 def get_arc(name: str) -> list[Beat]:
     """Return the 6 beats for an arc, or raise KeyError if unknown."""
     return ARC_LIBRARY[name]
+
+
+_FREE_BEAT_LEANS = [
+    RenderClass.COMPLEX_MOTION,
+    RenderClass.FACE,
+    RenderClass.ABSTRACT_FLUID,
+    RenderClass.COMPLEX_MOTION,
+]
+
+
+def make_free_beats(n: int) -> list[Beat]:
+    """Return n generic beats for free-form N-shot planning (no named arc).
+
+    Used when num_shots != 6. Opening and closing beats anchor the sequence;
+    middle beats cycle through render leans so the LLM gets varied soft
+    defaults across a longer sequence.
+    """
+    if n < 1:
+        raise ValueError(f"num_shots must be >= 1, got {n}")
+    if n == 1:
+        return [Beat("opening", "establish the scene and introduce the subject", RenderClass.WIDE_ENVIRONMENT)]
+    beats = [Beat("opening", "establish the scene and introduce the subject", RenderClass.WIDE_ENVIRONMENT)]
+    for i in range(1, n - 1):
+        beats.append(Beat(
+            f"shot {i + 1}",
+            "develop the narrative",
+            _FREE_BEAT_LEANS[(i - 1) % len(_FREE_BEAT_LEANS)],
+        ))
+    beats.append(Beat("closing", "resolve and settle the sequence", RenderClass.WIDE_ENVIRONMENT))
+    return beats

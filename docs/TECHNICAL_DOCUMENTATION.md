@@ -83,13 +83,13 @@ those hashes in the same commit, which makes any modification visible in review.
 |---|---|---|
 | `phases/arcs.py` | Arc library (4 arcs × 6 beats with soft render_leans); non-frozen data | Built (P6) |
 | `phases/motion.py` | Provisional motion-preset vocabulary; non-frozen; TODO(P12) | Built (P6) |
-| `phases/mock_plan_provider.py` | Canned 6-shot plan for mock-mode planning | Built (P6) |
-| `phases/planner.py` | SceneModel + photo ─► 6 × Shot; arc selection + guard + deterministic routing | Built (P6) |
+| `phases/mock_plan_provider.py` | Canned plan for mock-mode planning; cycles 6 canned shots to fill N slots (default 16) | Built (P6) |
+| `phases/planner.py` | SceneModel + photo ─► N × Shot (default 16); arc selection for 6-shot runs, free-form beats otherwise; guard + deterministic routing | Built (P6) |
 | `phases/executor.py` | Fan-out, submit/poll, drift scoring, quality-retry, resume | Built (P7) |
 | `phases/assembler.py` | RunState ─► Storyboard; metrics; shot grid; storyboard.json | Built (P8) |
 | `pipeline.py` | Wires the five phases; owns the cost ceiling; selects mock vs real impls; resume-based plan-review | Built (P9) |
 | `phases/model_limits.py` | Real per-model duration constraints + clamp_duration(); non-frozen, tracks the catalog | Built (P12.1b) |
-| `cli.py` | Typer app: run / resume / status / list; --arc, --review; prints run_id | Built (P10) |
+| `cli.py` | Typer app: run / resume / status / list; --arc, --shots, --aspect-ratio, --review; prints run_id | Built (P10) |
 | `config.py` | pydantic-settings Settings; constructed once at the CLI boundary | Built (P1) |
 
 ### Layer D — Verification
@@ -304,7 +304,13 @@ shot's `model_reason`**. This keeps every off-lean routing choice auditable and
 preserves the deterministic-routing story — lean is the default, deviation is
 allowed, deviation is always justified.
 
-**Default-arc selection flow (when the user names no arc):**
+**Arc selection is active only when `num_shots == 6` (the arc length).** For
+any other shot count the planner uses free-form N-beat planning via
+`make_free_beats(n)`: opening beat (WIDE_ENVIRONMENT) → middle beats cycling
+COMPLEX_MOTION / FACE / ABSTRACT_FLUID → closing beat (WIDE_ENVIRONMENT). No
+arc-selection LLM call is made; `--arc` is ignored.
+
+**Default-arc selection flow (6-shot runs, when the user names no arc):**
 1. User named an arc → use it.
 2. Else → the planner reads scene + description, selects the best-fitting arc
    from the library, and records a one-line reason.
@@ -466,8 +472,8 @@ between design assumptions and reality, each resolved by decision:
    carries `MODEL_DURATIONS` + `clamp_duration()`; the planner clamps each
    shot's duration **after** `route()` assigns the model (the clamp needs the
    model); the total-duration hard bound is **removed** — validation is now
-   "exactly 6 shots + valid render_classes"; the planner prompt teaches
-   realistic per-model ranges so clamping is the exception.
+   "exactly num_shots shots (default 16) + valid render_classes"; the planner
+   prompt teaches realistic per-model ranges so clamping is the exception.
 4. **Billing is in credits, and `generate_video` supports `get_cost: true`** —
    a no-spend cost preflight. Resolved: a `preflight_cost(shot)` method is added
    to the HiggsfieldClient Protocol (P12.2 — foundation reopening, hash regen).
@@ -634,11 +640,17 @@ a false positive.
 | P13 | drift/clip_scorer.py (real CLIP — lazy torch, PyAV mid-point frame, pure-Python cosine, fail→0.0) | ✅ Done |
 | P13-live | Verify real CLIP scoring on an actual Higgsfield .mp4 (needs a real generated video) | ⬜ At deploy/real-run |
 | P14 | README + .env.example + TODO sweep + final gates | ✅ Done |
+| P15 | Variable shot count (num_shots, default 16, free-form N-beat planning via make_free_beats); aspect ratio (aspect_ratio, default 16:9); --shots and --aspect-ratio CLI flags; threaded through config → pipeline → HiggsfieldClient / planner / MockPlanProvider | ✅ Done |
 | P14.1 | Run-status lifecycle fix (PLANNING→EXECUTING→COMPLETE persisted; ABORTED unwired by design) | ✅ Done |
 | — | Milestone full-integrity sweep (separate session, whole-tree) | ✅ Done — 8 concerns found |
 | SWEEP-FIX-1 | C1,C3,C4,C5,C6 (plan-review contract, reconcile cost, budget race, status lifecycle, orphan rows) | ✅ Done |
 | SWEEP-FIX-2 | C2,C7 (Protocol reconciliation + crash-safe reconcile) — approved foundation reopening | ✅ Done |
 | — | Focused re-verification (separate session) | ✅ **All 8 resolved, gates green** (58 tests) |
+| D2-v2a | REST transport rebuilt: four real models on api.higgsfield.ai, full render_class parity, new endpoint shapes | ✅ Done |
+| D2-v2b | REST idempotency: Idempotency-Key header, crash-recovery via idempotent re-submit | ✅ Done |
+| D2-v2b-fix | Idempotency facts corrected from confirmed docs (no fixed expiry, 7-day data retention, 422 on different params) | ✅ Done |
+| D5 | Real cost preflight: `POST /estimate/{endpoint_id}` → `{"usd":"<str>"}`. Static table was fallback-only. Zero cost attribution for failed/nsfw terminals. | ✅ Done |
+| D5b | Fail-closed spend gate: removed `REST_COST_PER_SECOND` and `_static_cost()`. Estimate failure raises `HiggsfieldError` → `CostPreviewUnavailableError` at pipeline level. CLI catches cleanly. | ✅ Done (114 tests) |
 
 A working mock demo exists at P10; CI-green regression coverage at P11; real
 generation from P12.
@@ -712,24 +724,31 @@ REST model mappings for the three render_classes that have none today.
 | Marker | Status |
 |---|---|
 | `TODO(P12.5-live)` #1 (submit endpoint) | ✅ **RESOLVED** against Higgsfield's authenticated Cloud API docs. Real route is `POST /{model_id}` (e.g. `higgsfield-ai/dop/standard`), not the earlier `/v2/generate` placeholder. Wired in D2. |
-| `TODO(P12.5-live)` #2 (REST get_cost) | ✅ **RESOLVED** — the Cloud API genuinely has no cost endpoint (only submit/status/cancel exist). REST projects cost from the static COST_PER_SECOND table and reconciles actual credits post-submit; `nsfw`/`failed` refund, so reconciliation reads the real terminal status. Wired in D2. |
+| `TODO(P12.5-live)` #2 (REST get_cost) | ✅ **RE-RESOLVED (D5/D5b)** — the Cloud API has `POST /estimate/{endpoint_id}` for no-spend cost preflight → `{"usd":"<str>"}`. Fail-closed (D5b): no static fallback; estimate failure raises `HiggsfieldError` → `CostPreviewUnavailableError` at pipeline level. `REST_COST_PER_SECOND` and `_static_cost()` deleted. `nsfw`/`failed`/`canceled` terminals auto-refunded → `cost_usd=0.0` in the normalized envelope. |
 | `TODO(P13-live)` (real CLIP) | ✅ **CLOSED** — ran the real model: seed image vs its generated `.mp4` = **0.89** (clears ABSTRACT_FLUID 0.65 with margin, not a suspicious ~1.0); unrelated white-PNG control = **0.42** (proves discrimination). Note: weight download may route through the Xet CDN (`cas-server.xethub.hf.co`); set `HF_HUB_DISABLE_XET=1` or allowlist that host in restricted networks. |
-| First paid REST submit (`_upload_local` + one real DoP shot) | ⬜ **OPEN (spend)** — would add a real DoP clip via the REST path alongside the already-proven MCP generation, and exercise the presigned-PUT upload end to end. Requires funding cloud.higgsfield.ai API credits (a separate credit pool from the MCP plus-plan). On its own this proves one COMPLEX_MOTION shot, not a full run. |
-| REST model mapping for FACE, WIDE_ENVIRONMENT, ABSTRACT_FLUID | ⬜ **OPEN (code/config)** — `REST_MODEL_CATALOG` (`clients/higgsfield_rest_transport.py:113-118`) maps only `COMPLEX_MOTION → higgsfield-ai/dop/standard`. A shot of any other render_class raises `HiggsfieldError("render_class … has no REST model mapping")` at submit. The plan-review preflight does not catch it, because REST cost is a static estimate that never consults the mapping. Every built-in arc includes FACE and WIDE_ENVIRONMENT beats, so a full six-shot run cannot complete over REST until DoP/Soul models are chosen and added for these three classes. |
+| First paid REST submit (one real shot, any render_class) | ⬜ **OPEN (spend)** — exercises the live API path end-to-end including `Idempotency-Key` deduplication and the presigned-PUT upload flow. Requires funding api.higgsfield.ai API credits (separate pool from MCP plus-plan). |
+| REST model mapping for FACE, WIDE_ENVIRONMENT, ABSTRACT_FLUID | ✅ **RESOLVED (D2-v2a)** — `REST_MODEL_CATALOG` maps all four render_classes: FACE→Seedance 2.0, COMPLEX_MOTION→Kling 3.0 Std, WIDE_ENVIRONMENT→Seedance 2.5, ABSTRACT_FLUID→Wan 2.6. Full six-shot runs now possible over REST. |
+| REST reconcile crash-safety | ✅ **RESOLVED (D2-v2b)** — `Idempotency-Key` header on submit; `show_generations` over REST returns empty (fingerprint reconcile → None → re-submit with same key → API deduplicates). |
 
-**Two-catalog reality (confirmed at deploy):** the MCP connector (higgsfield.ai)
-exposes Seedance/Kling/Veo/Wan; the REST Cloud API (cloud.higgsfield.ai) exposes
-Higgsfield's own DoP/Soul models under a different taxonomy, billed from a separate
-credit pool. One `call_tool` seam abstracts two genuinely different Higgsfield
-products. One render_class (COMPLEX_MOTION → DoP Standard, whose signature is a real
-`motions` camera-motion parameter) is mapped as a working demonstration; the other
-three raise a clear "no REST model mapping" error rather than hitting a wrong URL.
-Full render_class→DoP mapping is a documented config step.
+**Two-catalog reality (D2-v2a confirmed):** the MCP connector (higgsfield.ai)
+exposes Seedance/Kling/Veo/Wan via plus-plan credits; the REST Cloud API
+(api.higgsfield.ai) exposes Seedance 2.0/Kling 3.0 Std/Seedance 2.5/Wan 2.6 with
+a separate credit pool. `REST_MODEL_CATALOG` maps all four render_classes. One
+`call_tool` seam abstracts both products; the adapter never learns which transport
+it is talking to.
 
-**REST reconcile limitation:** the Cloud API has no request-history endpoint, so
-`reconcile` cannot recover an orphaned job over REST. A crash in the SUBMITTING
-window followed by a resume fails loudly over REST rather than silently
-double-charging — the safer failure, documented rather than hidden.
+**REST reconcile and crash-recovery (D2-v2b — limitation retired):** the REST API
+has no generations-list endpoint, so `show_generations` over REST returns `{"results":
+[]}`. The adapter's fingerprint reconcile always returns `None` — this is intentional:
+REST crash-recovery does NOT use history lookup. Instead, the executor receives `None`,
+re-submits with the same DB-persisted `idem_key`, and the `Idempotency-Key` header
+causes the API to deduplicate — returning the original `request_id` with no double
+charge. Key facts (confirmed from Higgsfield docs): format 1–255 visible ASCII no
+whitespace (UUID recommended); no fixed expiry — intended for timeout/5xx retry, hold
+stable until initial response received; request data retained 7 days (`expires_after`
+default 604800 s); reusing a key with different parameters returns 422. MCP-transport
+reconcile (fingerprint-based via `show_generations`) is unchanged behind the same
+Protocol signature.
 
 ### Known issues (unresolved)
 
@@ -780,6 +799,12 @@ demo: https://directoragent.onrender.com/docs.
   hashes. The executor/store/assembler are untouched.
 - **Add a state backend:** implement the StateStore protocol (e.g. asyncpg) and
   select it at the pipeline injection point. Phases are unaffected.
+- **Change shot count:** pass `--shots N` on the CLI or set `NUM_SHOTS=N`. For
+  N=6 the named-arc path runs; for any other N the free-form `make_free_beats(n)`
+  path runs (no arc selection, no additional LLM call). No foundation touch.
+- **Change aspect ratio:** pass `--aspect-ratio 9:16` on the CLI or set
+  `ASPECT_RATIO=9:16`. On resume, repeat the same flag so `HiggsfieldClient`
+  uses the matching ratio (aspect_ratio is not persisted with the run).
 - **Add an arc template:** add a named six-beat list (name/intent/render_lean
   per beat) to the arc library module. The planner consumes it as data; no
   prompt rewrite, no routing change, no foundation touch.
