@@ -218,11 +218,24 @@ class HiggsfieldClient:
         # handshake. submit() sends the same params PLUS the resolved media.
         params = self._generate_params(shot, media_id=None)
         params["get_cost"] = True
-        resp = await self._mcp("generate_video", params=params)
+        try:
+            resp = await self._mcp("generate_video", params=params)
+        except (
+            httpx.HTTPStatusError,
+            httpx.TimeoutException,
+            httpx.TransportError,
+        ) as exc:
+            raise HiggsfieldError(
+                "cost estimate unavailable (network error after retries); "
+                "refusing to gate spend on an approximation"
+            ) from exc
         cost = _first(resp, ("cost",))
         credits = _first(cost, ("credits_exact", "credits")) if cost else None
         if credits is None:
-            raise HiggsfieldError(f"no cost in get_cost response: {resp!r}")
+            raise HiggsfieldError(
+                "cost estimate unavailable: no cost in get_cost response — "
+                "refusing to gate spend on an approximation"
+            )
         return float(credits)
 
     async def submit(self, shot: Shot, idem_key: str) -> str:

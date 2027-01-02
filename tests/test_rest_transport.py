@@ -19,10 +19,10 @@ We stub httpx.AsyncClient.request and assert against the confirmed contract:
 (e) FLAT REST -> MCP {"results":[{...}]} envelope normalization, driven
     THROUGH the real adapter
 (f) 4xx/5xx surface as httpx.HTTPStatusError (tenacity classifier)
-(g) D5 — real cost preflight (POST /estimate/{endpoint_id}):
+(g) D5/D5b — real cost preflight (POST /estimate/{endpoint_id}), fail-closed:
     hits the estimate endpoint with the correct per-model body;
     parses {"usd":"<string>"} → float;
-    falls back to REST_COST_PER_SECOND static rates with a WARNING on failure;
+    raises HiggsfieldError on ANY failure (no static fallback — D5b);
     failed/nsfw/canceled terminals reconcile to zero cost (cost_usd=0.0).
 (h) D2-v2b — Idempotency-Key header:
     rest_idem_key() is deterministic across instantiations;
@@ -30,8 +30,6 @@ We stub httpx.AsyncClient.request and assert against the confirmed contract:
     resume (same idem_key) re-sends identical header;
     show_generations returns empty so reconcile returns None gracefully
 """
-
-import logging
 
 import httpx
 import pytest
@@ -42,7 +40,6 @@ from directoragent.clients.higgsfield import (
     _is_transient,
 )
 from directoragent.clients.higgsfield_rest_transport import (
-    REST_COST_PER_SECOND,
     REST_MODEL_CATALOG,
     _ROUTES,
     HiggsfieldRestTransport,
@@ -522,48 +519,54 @@ async def test_preflight_cost_estimate_body_has_no_null_image_field(monkeypatch)
     assert "prompt" in body
 
 
-async def test_preflight_cost_falls_back_to_kling_static_rate_on_estimate_failure(
-    monkeypatch, caplog
-):
-    # Estimate endpoint → 500 → fallback to static Kling 3.0 rate ($0.112/s).
+async def test_preflight_cost_raises_on_estimate_500(monkeypatch):
+    # D5b: estimate endpoint → 500 → HiggsfieldError raised, NOT a static fallback.
     calls = _install(monkeypatch, lambda m, u, k: FakeResponse(500))
     hf = HiggsfieldClient(api_key="unused", call_tool=_transport())
     shot = _shot(RenderClass.COMPLEX_MOTION, Model.KLING_3, duration_s=5)
-    with caplog.at_level(logging.WARNING):
-        cost = await hf.preflight_cost(shot)
-    assert cost == pytest.approx(0.112 * 5)
-    # The estimate endpoint WAS hit (and failed); static fallback used.
-    assert len(calls) == 1
+    with pytest.raises(HiggsfieldError, match="cost estimate unavailable"):
+        await hf.preflight_cost(shot)
+    # The estimate endpoint WAS hit; no silent fallback.
+    assert len(calls) >= 1
     assert "/estimate/" in calls[0]["url"]
-    assert "falling back" in caplog.text.lower()
 
 
-async def test_preflight_cost_falls_back_to_seedance_25_static_rate_on_estimate_failure(
-    monkeypatch, caplog
-):
-    # Estimate endpoint → 500 → fallback to static Seedance 2.5 rate ($0.0738/s).
+async def test_preflight_cost_raises_on_estimate_failure_wide_environment(monkeypatch):
+    # D5b: any render_class → same fail-closed behavior on 500.
     _install(monkeypatch, lambda m, u, k: FakeResponse(500))
     hf = HiggsfieldClient(api_key="unused", call_tool=_transport())
     shot = _shot(RenderClass.WIDE_ENVIRONMENT, Model.VEO_3_1, duration_s=8)
-    with caplog.at_level(logging.WARNING):
-        cost = await hf.preflight_cost(shot)
-    assert cost == pytest.approx(0.0738 * 8)
+    with pytest.raises(HiggsfieldError, match="cost estimate unavailable"):
+        await hf.preflight_cost(shot)
 
 
-async def test_preflight_cost_falls_back_on_missing_usd_field(monkeypatch, caplog):
-    # Estimate returns 200 but no "usd" key → treated as a failure → fallback.
+async def test_preflight_cost_raises_on_missing_usd_field(monkeypatch):
+    # D5b: estimate returns 200 but no "usd" key → HiggsfieldError, NOT fallback.
     _install(monkeypatch, lambda m, u, k: FakeResponse(200, {"error": "model busy"}))
     hf = HiggsfieldClient(api_key="unused", call_tool=_transport())
     shot = _shot(RenderClass.COMPLEX_MOTION, Model.KLING_3, duration_s=5)
-    with caplog.at_level(logging.WARNING):
-        cost = await hf.preflight_cost(shot)
-    assert cost == pytest.approx(0.112 * 5)
+    with pytest.raises(HiggsfieldError, match="cost estimate unavailable"):
+        await hf.preflight_cost(shot)
 
 
-def test_rest_cost_table_covers_all_render_classes():
-    for rc in RenderClass:
-        assert rc in REST_COST_PER_SECOND
-        assert REST_COST_PER_SECOND[rc] > 0
+async def test_preflight_cost_raises_on_unparseable_usd(monkeypatch):
+    # D5b: estimate returns {"usd": "not-a-number"} → HiggsfieldError.
+    _install(monkeypatch, lambda m, u, k: FakeResponse(200, {"usd": "not-a-number"}))
+    hf = HiggsfieldClient(api_key="unused", call_tool=_transport())
+    shot = _shot(RenderClass.COMPLEX_MOTION, Model.KLING_3, duration_s=5)
+    with pytest.raises(HiggsfieldError, match="cost estimate unavailable"):
+        await hf.preflight_cost(shot)
+
+
+async def test_preflight_cost_error_message_mentions_refusing_to_gate_spend(monkeypatch):
+    # D5b: the error message must make the spend-gate rationale clear.
+    _install(monkeypatch, lambda m, u, k: FakeResponse(500))
+    hf = HiggsfieldClient(api_key="unused", call_tool=_transport())
+    shot = _shot(RenderClass.COMPLEX_MOTION, Model.KLING_3, duration_s=5)
+    with pytest.raises(HiggsfieldError) as exc_info:
+        await hf.preflight_cost(shot)
+    assert "refusing to gate spend" in str(exc_info.value).lower() or \
+           "cost estimate unavailable" in str(exc_info.value).lower()
 
 
 # Cost reconciliation: failed/nsfw/canceled terminals → zero cost

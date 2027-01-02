@@ -1,10 +1,11 @@
-"""REST transport for the Higgsfield adapter (D2-v2b / D5).
+"""REST transport for the Higgsfield adapter (D2-v2b / D5 / D5b).
 
 Revised against the expanded Higgsfield Cloud API: four real models on
 api.higgsfield.ai, each mapped to a specific render_class with its own
 request body shape. The DoP placeholder from D2 is retired.
 
-Contract (D2-v2b — adds Idempotency-Key header support; D5 — real cost preflight):
+Contract (D2-v2b — adds Idempotency-Key header support; D5/D5b — real cost
+preflight, fail-closed):
   - base https://api.higgsfield.ai, auth `Authorization: Key KEY_ID:KEY_SECRET`
   - submit  POST /{endpoint_id} — the endpoint IS the path;
     Idempotency-Key header (1–255 visible ASCII, no whitespace; UUID recommended)
@@ -15,9 +16,11 @@ Contract (D2-v2b — adds Idempotency-Key header support; D5 — real cost prefl
   - poll   GET  /requests/{request_id}/status
   - cancel POST /requests/{request_id}/cancel
   - estimate POST /estimate/{endpoint_id} — same body as submit (sans image)
-    → {"usd": "<string dollar amount>"}.  No-spend; primary cost preflight (D5).
-    Cost unit is USD.  Falls back to REST_COST_PER_SECOND static rates with a
-    WARNING if the call fails (network, unexpected shape).
+    → {"usd": "<string dollar amount>"}.  No-spend; the ONLY cost preflight
+    source over REST (D5b — FAIL-CLOSED: no static fallback; no spend without
+    a real quote).  Transient errors (5xx/timeout) are retried by the adapter's
+    tenacity before the error surfaces.  Structural failures (missing/bad usd
+    field) raise HiggsfieldError immediately.
   - completed FLAT response: {"status":"completed","request_id":..,
     "video":{"url":..}} — video asset at video.url (unchanged from D2)
   - status vocabulary: queued|in_progress (running), completed (succeeded),
@@ -30,7 +33,13 @@ COST RECONCILIATION (D5): The status endpoint is the authoritative per-request
 cost figure.  nsfw / failed / canceled / cancelled terminals are auto-refunded
 (zero actual cost); the normalized job entry carries cost_usd=0.0 for those.
 Do NOT use /models/usage for reconciliation (docs warn it lags and is not a
-billing record).  REST_COST_PER_SECOND is now FALLBACK ONLY (estimate fails).
+billing record).
+
+SPEND GATE GUARANTEE (D5b): there is NO static cost fallback in the REST path.
+A cost estimate failure (network/shape/parse) raises HiggsfieldError and
+surfaces as CostPreviewUnavailableError at the pipeline level.  The plan-review
+and executor always see a real quote or a clean error — never a fabricated
+approximation.
 
 FOUR REST MODELS — one per render_class (D2-v2a confirmed schemas):
   FACE           → Seedance 2.0  bytedance/seedance-2.0/reference-to-video
@@ -225,13 +234,6 @@ REST_MODEL_CATALOG: dict[RenderClass, RestModel] = {
 # UNCONFIRMED — routing.py placeholder used; calibrate before trusting --max-cost:
 #   Seedance 2.0:  $0.10/s  (routing.py Model.SEEDANCE_2 placeholder)
 #   Wan 2.6:       $0.08/s  (routing.py Model.WAN_2_6 placeholder)
-REST_COST_PER_SECOND: dict[RenderClass, float] = {
-    RenderClass.FACE: 0.10,               # Seedance 2.0 — UNCONFIRMED placeholder
-    RenderClass.COMPLEX_MOTION: 0.112,    # Kling 3.0 Std — confirmed published rate
-    RenderClass.WIDE_ENVIRONMENT: 0.0738, # Seedance 2.5 — confirmed published rate
-    RenderClass.ABSTRACT_FLUID: 0.08,    # Wan 2.6 — UNCONFIRMED placeholder
-}
-
 # MCP catalog id -> render_class / Model: pure data reads of frozen tables
 # so the routing FUNCTION is never called (invariant #3).
 _MCP_ID_TO_RENDER_CLASS: dict[str, RenderClass] = {
@@ -349,21 +351,23 @@ class HiggsfieldRestTransport:
         return REST_MODEL_CATALOG[render_class]
 
     async def _estimate_cost(self, mcp_model_id: str | None, mcp_params: dict) -> dict:
-        """Real cost preflight via POST /estimate/{endpoint_id} (D5).
+        """Real cost preflight via POST /estimate/{endpoint_id} (D5/D5b).
 
-        Sends the same model body the real submit would use (minus null image
-        fields — cost is model/duration-driven, not image-driven).  Parses
-        {"usd": "<string>"} → float.  Cost unit is USD.
+        FAIL-CLOSED (D5b): there is NO static fallback.  If the call fails or
+        returns an unexpected shape, this method raises HiggsfieldError with a
+        clear "refusing to gate spend" message.  The caller must NOT proceed to
+        spend without a real quote.
 
-        On any failure (network error, non-200, missing/malformed usd field),
-        logs a WARNING and falls back to _static_cost() so plan-review never
-        hard-fails on a cost lookup.
+        Transient errors (5xx/timeout) propagate as HTTPStatusError so the
+        adapter's tenacity can retry them.  Structural errors (missing or
+        unparseable 'usd' field) raise HiggsfieldError immediately — those are
+        not transient and should not be retried.
         """
         render_class = _MCP_ID_TO_RENDER_CLASS.get(mcp_model_id or "")
         if render_class is None:
             raise HiggsfieldError(
-                f"unknown MCP catalog model id {mcp_model_id!r} — cannot "
-                "estimate REST cost"
+                f"cost estimate unavailable: unknown MCP catalog model id "
+                f"{mcp_model_id!r} — refusing to gate spend on an approximation"
             )
         rest_model = REST_MODEL_CATALOG[render_class]
         # Build the model body and strip null image fields; cost is not
@@ -375,40 +379,28 @@ class HiggsfieldRestTransport:
         }
         method, tmpl = _ROUTES["estimate"]
         path = tmpl.format(endpoint_id=rest_model.endpoint_id)
-        try:
-            resp = await self._request(method, path, json=estimate_body)
-            usd_str = resp.get("usd")
-            if usd_str is None:
-                raise ValueError(f"estimate response missing 'usd' field: {resp!r}")
-            usd = float(usd_str)
-        except Exception as exc:
-            log.warning(
-                "REST /estimate/%s failed (%s); falling back to static rate",
-                rest_model.endpoint_id, exc,
+        # HTTPStatusError (5xx/4xx) propagates here so the adapter's tenacity
+        # retries transients.  After all retries are exhausted, preflight_cost()
+        # in the adapter catches the HTTPStatusError and raises HiggsfieldError.
+        resp = await self._request(method, path, json=estimate_body)
+        usd_str = resp.get("usd")
+        if usd_str is None:
+            raise HiggsfieldError(
+                f"cost estimate unavailable: /estimate/{rest_model.endpoint_id} "
+                f"returned no 'usd' field — refusing to gate spend on an "
+                f"approximation (response: {resp!r})"
             )
-            return self._static_cost(mcp_model_id, mcp_params)
+        try:
+            usd = float(usd_str)
+        except (TypeError, ValueError) as exc:
+            raise HiggsfieldError(
+                f"cost estimate unavailable: /estimate/{rest_model.endpoint_id} "
+                f"returned unparseable usd value {usd_str!r} — refusing to gate "
+                f"spend on an approximation"
+            ) from exc
         # Return in the same {"cost":{"credits":N,...}} shape the adapter reads,
         # with the USD value stored there (REST cost unit is USD, not credits).
         return {"cost": {"credits": usd, "credits_exact": usd}}
-
-    def _static_cost(self, mcp_model_id: str | None, body: dict) -> dict:
-        """FALLBACK ONLY (D5) — real preflight is _estimate_cost().
-
-        Used when POST /estimate/{endpoint_id} fails.  Uses REST_COST_PER_SECOND
-        (confirmed rates for Kling 3.0 / Seedance 2.5; routing.py placeholders
-        for Seedance 2.0 / Wan 2.6 — calibrate those before trusting --max-cost
-        in REST mode).  Cost unit is USD (stored in the "credits" field because
-        that is what the adapter's preflight_cost() reads).
-        """
-        render_class = _MCP_ID_TO_RENDER_CLASS.get(mcp_model_id or "")
-        if render_class is None:
-            raise HiggsfieldError(
-                f"unknown MCP catalog model id {mcp_model_id!r} — cannot "
-                "estimate REST cost"
-            )
-        rate = REST_COST_PER_SECOND[render_class]
-        est = rate * float(body.get("duration") or 0)
-        return {"cost": {"credits": est, "credits_exact": est}}
 
     async def _job_display(self, params: dict) -> dict:
         job_id = params["id"]

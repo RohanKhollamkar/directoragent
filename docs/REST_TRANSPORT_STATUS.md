@@ -46,25 +46,24 @@ Motion is folded into the prompt text — never sent as a REST parameter.
 
 ---
 
-## Cost preflight (D5 — real estimate endpoint)
+## Cost preflight (D5/D5b — real estimate endpoint, fail-closed)
 
-**Primary**: `POST /estimate/{endpoint_id}` with the same body the real submit
-would send (null image fields stripped — cost is model/duration-driven).
+**Only source**: `POST /estimate/{endpoint_id}` with the same body the real
+submit would send (null image fields stripped — cost is model/duration-driven).
 Response: `{"usd": "<string dollar amount>"}`. Cost unit is **USD**.
 
-**Fallback** (`REST_COST_PER_SECOND`): used when `/estimate/` fails (network,
-unexpected shape). Logs a WARNING. Static rates:
+**Fail-closed (D5b)**: there is **no static fallback**. If `/estimate/` fails
+(network/5xx after tenacity retries, missing or unparseable `usd` field), the
+transport raises `HiggsfieldError("cost estimate unavailable; refusing to gate
+spend on an approximation")`. The pipeline converts this to
+`CostPreviewUnavailableError` which the CLI and web layer catch as a clean named
+error — not a silent approximation and not an opaque 500.
 
-| RenderClass | Fallback rate | Status |
-|---|---|---|
-| `FACE` (Seedance 2.0) | $0.10/s | UNCONFIRMED placeholder |
-| `COMPLEX_MOTION` (Kling 3.0 Std) | $0.112/s | Confirmed published rate |
-| `WIDE_ENVIRONMENT` (Seedance 2.5) | $0.0738/s | Confirmed published rate |
-| `ABSTRACT_FLUID` (Wan 2.6) | $0.08/s | UNCONFIRMED placeholder |
-
-The unconfirmed static rates (Seedance 2.0, Wan 2.6) no longer gate plan-review
-— they are only used when the real estimate endpoint fails. Calibrate them for
-`--max-cost` accuracy in REST mode.
+**Rationale**: a spend gate must not proceed on a fabricated cost. The two
+unconfirmed static rates from D5 (`FACE` Seedance 2.0 / `ABSTRACT_FLUID` Wan 2.6)
+were arbitrary placeholders — presenting them as a fallback on a spend gate
+risked a budget decision on a fabricated number. The `REST_COST_PER_SECOND`
+table and `_static_cost()` method have been deleted.
 
 **Cost reconciliation**: `nsfw` / `failed` / `canceled` / `cancelled` terminals
 are auto-refunded by Higgsfield (zero actual cost). The normalized job entry
@@ -139,6 +138,6 @@ MCP envelope shape before returning to the adapter.
 | `reconcile()` history lookup over REST | Not available — no generations-list endpoint. Recovery via idempotent re-submit (see above). |
 | `models_explore` over REST | Raises `HiggsfieldError` — use the MCP transport for catalog discovery. |
 | `_upload_local` presigned PUT | Shape-verified; blocked in Claude sandbox by egress proxy (CONNECT 403). Verify in a deployed container. |
-| Seedance 2.0 / Wan 2.6 fallback cost rates | Unconfirmed static placeholders — only used when `/estimate/` fails; calibrate for `--max-cost` accuracy. |
 | First live paid REST submit | ⬜ OPEN (spend) — needs funded `api.higgsfield.ai` credits. |
-| "No REST cost endpoint" limitation | ✅ **RETIRED (D5)** — `POST /estimate/{endpoint_id}` is the primary preflight; static table is fallback-only. |
+| "No REST cost endpoint" limitation | ✅ **RETIRED (D5)** — `POST /estimate/{endpoint_id}` is the primary preflight. |
+| "Static cost fallback" limitation | ✅ **RETIRED (D5b)** — fail-closed; `REST_COST_PER_SECOND` and `_static_cost()` deleted. |

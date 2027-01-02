@@ -649,7 +649,8 @@ a false positive.
 | D2-v2a | REST transport rebuilt: four real models on api.higgsfield.ai, full render_class parity, new endpoint shapes | ✅ Done |
 | D2-v2b | REST idempotency: Idempotency-Key header, crash-recovery via idempotent re-submit | ✅ Done |
 | D2-v2b-fix | Idempotency facts corrected from confirmed docs (no fixed expiry, 7-day data retention, 422 on different params) | ✅ Done |
-| D5 | Real cost preflight: `POST /estimate/{endpoint_id}` → `{"usd":"<str>"}`. Static table is fallback-only. Zero cost attribution for failed/nsfw terminals. | ✅ Done (112 tests) |
+| D5 | Real cost preflight: `POST /estimate/{endpoint_id}` → `{"usd":"<str>"}`. Static table was fallback-only. Zero cost attribution for failed/nsfw terminals. | ✅ Done |
+| D5b | Fail-closed spend gate: removed `REST_COST_PER_SECOND` and `_static_cost()`. Estimate failure raises `HiggsfieldError` → `CostPreviewUnavailableError` at pipeline level. CLI catches cleanly. | ✅ Done (114 tests) |
 
 A working mock demo exists at P10; CI-green regression coverage at P11; real
 generation from P12.
@@ -723,7 +724,7 @@ REST model mappings for the three render_classes that have none today.
 | Marker | Status |
 |---|---|
 | `TODO(P12.5-live)` #1 (submit endpoint) | ✅ **RESOLVED** against Higgsfield's authenticated Cloud API docs. Real route is `POST /{model_id}` (e.g. `higgsfield-ai/dop/standard`), not the earlier `/v2/generate` placeholder. Wired in D2. |
-| `TODO(P12.5-live)` #2 (REST get_cost) | ✅ **RE-RESOLVED (D5)** — the Cloud API has `POST /estimate/{endpoint_id}` for no-spend cost preflight → `{"usd":"<str>"}`. Primary cost source is now the real estimate endpoint (USD-denominated); `REST_COST_PER_SECOND` static table is fallback-only (logged WARNING on failure). `nsfw`/`failed`/`canceled` terminals auto-refunded → `cost_usd=0.0` in the normalized envelope. |
+| `TODO(P12.5-live)` #2 (REST get_cost) | ✅ **RE-RESOLVED (D5/D5b)** — the Cloud API has `POST /estimate/{endpoint_id}` for no-spend cost preflight → `{"usd":"<str>"}`. Fail-closed (D5b): no static fallback; estimate failure raises `HiggsfieldError` → `CostPreviewUnavailableError` at pipeline level. `REST_COST_PER_SECOND` and `_static_cost()` deleted. `nsfw`/`failed`/`canceled` terminals auto-refunded → `cost_usd=0.0` in the normalized envelope. |
 | `TODO(P13-live)` (real CLIP) | ✅ **CLOSED** — ran the real model: seed image vs its generated `.mp4` = **0.89** (clears ABSTRACT_FLUID 0.65 with margin, not a suspicious ~1.0); unrelated white-PNG control = **0.42** (proves discrimination). Note: weight download may route through the Xet CDN (`cas-server.xethub.hf.co`); set `HF_HUB_DISABLE_XET=1` or allowlist that host in restricted networks. |
 | First paid REST submit (one real shot, any render_class) | ⬜ **OPEN (spend)** — exercises the live API path end-to-end including `Idempotency-Key` deduplication and the presigned-PUT upload flow. Requires funding api.higgsfield.ai API credits (separate pool from MCP plus-plan). |
 | REST model mapping for FACE, WIDE_ENVIRONMENT, ABSTRACT_FLUID | ✅ **RESOLVED (D2-v2a)** — `REST_MODEL_CATALOG` maps all four render_classes: FACE→Seedance 2.0, COMPLEX_MOTION→Kling 3.0 Std, WIDE_ENVIRONMENT→Seedance 2.5, ABSTRACT_FLUID→Wan 2.6. Full six-shot runs now possible over REST. |

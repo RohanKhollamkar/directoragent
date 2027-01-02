@@ -6,12 +6,15 @@ mock_mode), then drives vision -> plan -> (cost gate) -> execute -> assemble.
 
 Real adapters (HiggsfieldClient, ClipDriftScorer) are imported lazily inside
 the non-mock branch so that mock mode — and therefore CI — never imports torch
-or open_clip.
+or open_clip.  HiggsfieldError is imported at the top level (it only pulls in
+httpx/tenacity, no torch) so CostPreviewUnavailableError can be raised from
+either the mock or real path.
 """
 
 from collections.abc import Callable
 from datetime import datetime, timezone
 
+from directoragent.clients.higgsfield import HiggsfieldError
 from directoragent.config import Settings
 from directoragent.phases import assembler, executor, planner
 from directoragent.phases.arcs import ARC_LIBRARY
@@ -35,6 +38,16 @@ class CostCeilingError(RuntimeError):
             f"projected plan cost ${projected:.2f} exceeds ceiling "
             f"${max_cost:.2f}; raise --max-cost or trim the plan"
         )
+
+
+class CostPreviewUnavailableError(RuntimeError):
+    """The cost estimate API failed — no spend without a real quote.
+
+    Raised when HiggsfieldClient.preflight_cost() raises HiggsfieldError
+    (either a network/5xx failure after tenacity retries, or an unexpected
+    response shape from /estimate/).  A spend gate must not proceed on a
+    fabricated cost.
+    """
 
 
 def _build_higgsfield_transport(settings: Settings):
@@ -139,7 +152,10 @@ async def run(
                 scene, description, plan_provider, run_id,
                 arc_name=arc_name, num_shots=settings.num_shots
             )
-            per_shot_costs = [await hf.preflight_cost(s) for s in shots]
+            try:
+                per_shot_costs = [await hf.preflight_cost(s) for s in shots]
+            except HiggsfieldError as exc:
+                raise CostPreviewUnavailableError(str(exc)) from exc
             projected = sum(per_shot_costs)
             if projected > settings.max_cost_usd:
                 raise CostCeilingError(projected, settings.max_cost_usd)
@@ -164,7 +180,10 @@ async def run(
             # Plan-review is "stop before spend" in ALL cases: on an existing
             # run-id it re-prints the persisted plan (costs recomputed) and
             # returns — no status write, no executor, no spend.
-            per_shot_costs = [await hf.preflight_cost(s) for s in state.shots]
+            try:
+                per_shot_costs = [await hf.preflight_cost(s) for s in state.shots]
+            except HiggsfieldError as exc:
+                raise CostPreviewUnavailableError(str(exc)) from exc
             on_plan(state, sum(per_shot_costs), per_shot_costs)
             return None
 

@@ -15,7 +15,7 @@ from pydantic import ValidationError
 from directoragent import pipeline
 from directoragent.config import Settings
 from directoragent.phases.arcs import ARC_LIBRARY
-from directoragent.pipeline import CostCeilingError
+from directoragent.pipeline import CostCeilingError, CostPreviewUnavailableError
 from directoragent.state.sqlite_store import SqliteStateStore
 
 app = typer.Typer(help="DirectorAgent — one photo + scene -> N-shot storyboard.")
@@ -114,7 +114,7 @@ def run(
         asyncio.run(
             pipeline.run(photo, description, rid, settings, arc_name=arc, plan_only=plan_only)
         )
-    except CostCeilingError as e:
+    except (CostCeilingError, CostPreviewUnavailableError) as e:
         typer.echo(f"ERROR: {e}", err=True)
         raise typer.Exit(code=1)
 
@@ -143,7 +143,7 @@ def resume(
     # Same code path as run: pipeline loads the persisted plan and executes.
     try:
         asyncio.run(pipeline.run("", "", run_id, settings))
-    except CostCeilingError as e:
+    except (CostCeilingError, CostPreviewUnavailableError) as e:
         typer.echo(f"ERROR: {e}", err=True)
         raise typer.Exit(code=1)
 
