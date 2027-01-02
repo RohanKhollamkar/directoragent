@@ -1,12 +1,13 @@
-"""REST transport for the Higgsfield adapter (D2-v2a).
+"""REST transport for the Higgsfield adapter (D2-v2b).
 
 Revised against the expanded Higgsfield Cloud API: four real models on
 api.higgsfield.ai, each mapped to a specific render_class with its own
 request body shape. The DoP placeholder from D2 is retired.
 
-Contract (D2-v2a):
+Contract (D2-v2b — adds Idempotency-Key header support):
   - base https://api.higgsfield.ai, auth `Authorization: Key KEY_ID:KEY_SECRET`
-  - submit POST /{endpoint_id} — the endpoint IS the path
+  - submit POST /{endpoint_id} — the endpoint IS the path;
+    Idempotency-Key header prevents double-charges on retry/resume
   - poll   GET  /requests/{request_id}/status
   - cancel POST /requests/{request_id}/cancel
   - completed FLAT response: {"status":"completed","request_id":..,
@@ -50,6 +51,7 @@ NO live call: api.higgsfield.ai is blocked by the sandbox egress proxy;
 all tests stub httpx.AsyncClient.request against the recorded D2-v2a shapes.
 """
 
+import hashlib
 import logging
 import mimetypes
 from collections.abc import Callable
@@ -62,6 +64,32 @@ from directoragent.routing import ROUTING
 from directoragent.schema import Model, RenderClass
 
 log = logging.getLogger(__name__)
+
+
+def rest_idem_key(run_id: str, shot_id: str, attempt_number: int) -> str:
+    """Deterministic idempotency key for (run_id, shot_id, attempt_number).
+
+    Derivation: SHA-256 of the canonical UTF-8 string
+    "{run_id}:{shot_id}:{attempt_number}", formatted as a UUID-shaped hex
+    string (8-4-4-4-12, 36 chars total). UUID format is within common API key
+    length limits and uses only URL-safe characters.
+
+    The same triple always produces the same key across process restarts,
+    because the inputs are all persisted (run_id and shot_id are DB primary
+    keys; attempt_number is the quality-retry counter stored on the Attempt
+    row). Quality-retry attempts differ by attempt_number → different keys →
+    no cross-attempt deduplication.
+
+    Validity window: docs.higgsfield.ai was unreachable in the sandbox.
+    Assumed ≥24 h (typical REST API window); confirm and update this comment
+    once deployed. If keys expire before a realistic resume window, documents
+    it here — crash-recovery degrades to a fresh submit (same as before D2-v2b).
+    """
+    raw = f"{run_id}:{shot_id}:{attempt_number}".encode()
+    h = hashlib.sha256(raw).hexdigest()  # 64 lowercase hex chars
+    # UUID-shaped: 8-4-4-4-12 (first 32 hex chars of the digest used)
+    return f"{h[:8]}-{h[8:12]}-{h[12:16]}-{h[16:20]}-{h[20:32]}"
+
 
 # tool -> (method, path template). {endpoint_id}/{id} filled per call.
 _ROUTES: dict[str, tuple[str, str]] = {
@@ -247,20 +275,25 @@ class HiggsfieldRestTransport:
             return self._media_import_url(params)
         if tool == "media_confirm":
             return self._media_confirm(params)
-        if tool in ("show_generations", "models_explore"):
-            # The REST API is submit/status/cancel only — there is no
-            # generations-list or model-catalog endpoint, so reconcile() and
-            # catalog discovery are MCP-transport-only capabilities.
+        if tool == "show_generations":
+            # The REST API has no generations-list endpoint.  Return an empty
+            # results list so the adapter's fingerprint reconcile finds zero
+            # matches and returns None.  The executor then re-submits with the
+            # same idem_key — the Idempotency-Key header prevents a double
+            # charge (D2-v2b crash-recovery path).
+            return {"results": []}
+        if tool == "models_explore":
             raise HiggsfieldError(
-                f"no REST route for tool {tool!r} — the Cloud API exposes only "
-                "submit/status/cancel; reconcile and catalog discovery need the "
+                f"no REST route for tool {tool!r} — catalog discovery needs the "
                 "agent-mediated MCP transport"
             )
         raise HiggsfieldError(f"no REST route for tool {tool!r}")
 
     # --- HTTP boundary ------------------------------------------------------
-    async def _request(self, method: str, path: str, *, json: Any = None) -> Any:
-        resp = await self._client.request(method, path, json=json)
+    async def _request(
+        self, method: str, path: str, *, json: Any = None, extra_headers: dict | None = None
+    ) -> Any:
+        resp = await self._client.request(method, path, json=json, headers=extra_headers)
         resp.raise_for_status()  # 4xx/5xx -> httpx.HTTPStatusError, unswallowed
         return resp.json()
 
@@ -268,12 +301,16 @@ class HiggsfieldRestTransport:
     async def _generate_video(self, params: dict) -> dict:
         body = dict(params.get("params") or {})
         mcp_model_id = body.get("model")
+        # idem_key is threaded through by the adapter's submit(); REST reads it
+        # as the Idempotency-Key header; MCP tools ignore the unknown field.
+        idem_key: str | None = body.pop("idem_key", None)
         if body.pop("get_cost", False):
             return self._static_cost(mcp_model_id, body)
         rest_model = self._rest_model_for(mcp_model_id)
         method, tmpl = _ROUTES["generate_video"]
         path = tmpl.format(endpoint_id=rest_model.endpoint_id)
-        rest = await self._request(method, path, json=rest_model.build_body(body))
+        extra_headers = {"Idempotency-Key": idem_key} if idem_key else None
+        rest = await self._request(method, path, json=rest_model.build_body(body), extra_headers=extra_headers)
         return self._normalize_job(rest)
 
     def _rest_model_for(self, mcp_model_id: str | None) -> RestModel:

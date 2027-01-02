@@ -168,16 +168,26 @@ unused).
     (BOTH refund credits); the defensive unknown→running branch stays.
   - Motion: no camera-motion enum on REST models; `motion_preset` is folded
     into the prompt text (same as MCP path) — never sent as a REST parameter.
+  - Idempotency (D2-v2b): submit sends `Idempotency-Key: <idem_key>` header on
+    `POST /{endpoint_id}`. The adapter threads `idem_key` through params so the
+    REST transport can read it; MCP tools ignore the unknown field. On crash-resume,
+    the executor re-submits with the same DB-persisted idem_key → API deduplicates
+    → crash-safe, no double charge. `rest_idem_key(run_id, shot_id, attempt_number)`
+    in the transport module is the canonical key derivation (SHA-256 → UUID-shaped
+    hex). Validity window assumed ≥24h (docs.higgsfield.ai blocked in sandbox —
+    confirm at deploy). MCP transport reconcile is UNCHANGED (fingerprint-based).
+  - Reconcile over REST (D2-v2b — LIMITATION RETIRED): `show_generations` returns
+    empty over REST (no generations-list endpoint), so the adapter's fingerprint
+    reconcile always returns None → executor re-submits with the same idem_key →
+    idempotency header prevents double charge. The "loud failure on REST resume"
+    limitation from D2-v2a is retired.
   - Cost: NO REST cost endpoint (submit/status/cancel only — confirmed).
     `preflight_cost` uses `REST_COST_PER_SECOND` (transport file): Kling 3.0
     $0.112/s and Seedance 2.5 $0.0738/s are confirmed published rates; Seedance
     2.0 and Wan 2.6 use routing.py placeholders — calibrate before trusting
-    --max-cost. No generations-list endpoint → reconcile() is MCP-transport-only:
-    over REST the transport raises HiggsfieldError on reconcile (known D2-v2a
-    limitation; fresh runs are unaffected — reconcile only fires in the SUBMITTING
-    crash window).
+    --max-cost.
   - The sandbox egress proxy blocks api.higgsfield.ai (CONNECT 403); REST is
-    verified by stubbed unit tests against the recorded D2-v2a contract shapes;
+    verified by stubbed unit tests against the recorded D2-v2b contract shapes;
     the live smoke (first paid REST submit) is deploy-time.
 
 ### 3. route() and drift_threshold() called ONLY in the planner

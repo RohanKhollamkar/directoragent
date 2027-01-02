@@ -13,7 +13,8 @@ live generation (P12.4, job 58c50606, wan2_6 @ 5s, 13 credits):
   - generate_video and job_display wrap the job in {"results":[{...}]}; the
     completed job carries its asset at results[0].results.rawUrl.
   - status vocabulary (observed live): pending -> in_progress -> completed.
-  - the API has NO idempotency key on submit (see reconcile()).
+  - MCP path has NO idempotency key; REST path (D2-v2b) uses Idempotency-Key
+    header (threaded through params["idem_key"]). See reconcile() for details.
   - there is NO camera-motion parameter: motion_preset is folded into the prompt
     text here, never sent as a generate_video parameter.
 
@@ -227,9 +228,10 @@ class HiggsfieldClient:
     async def submit(self, shot: Shot, idem_key: str) -> str:
         media_id = await self._resolve_media(shot.reference.source)
         params = self._generate_params(shot, media_id)
-        # idem_key is intentionally NOT sent — the API has no idempotency key.
-        # reconcile() recovers a crashed submission by re-deriving the content
-        # fingerprint from the persisted Shot, so nothing is recorded here.
+        # Thread idem_key through params for transport-specific use.
+        # REST: pops it and sends as Idempotency-Key header (D2-v2b crash-safety).
+        # MCP tools: ignore unknown params silently — the agent path is unaffected.
+        params["idem_key"] = idem_key
         resp = await self._mcp("generate_video", params=params)
         # Confirmed live at P12.4: {"results": [{"id": <job uuid>, "status":
         # "pending", "model": ..., "params": {...}}]}.

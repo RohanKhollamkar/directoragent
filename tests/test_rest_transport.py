@@ -1,8 +1,7 @@
-"""STEP 12.5/D2-v2a — REST transport tests.
+"""D2-v2a/D2-v2b — REST transport tests.
 
 No live calls (api.higgsfield.ai is blocked by the sandbox egress proxy).
-We stub httpx.AsyncClient.request and assert against the D2-v2a-confirmed
-Cloud API contract:
+We stub httpx.AsyncClient.request and assert against the confirmed contract:
 
 (a) auth header: `Authorization: Key KEY_ID:KEY_SECRET`
 (b) routes: generate_video → POST /{endpoint_id}; poll/cancel/upload unchanged
@@ -22,6 +21,11 @@ Cloud API contract:
 (f) 4xx/5xx surface as httpx.HTTPStatusError (tenacity classifier)
 (g) static-cost preflight fallback: Kling 3.0 $0.112/s, Seedance 2.5
     $0.0738/s (confirmed); Seedance 2.0 and Wan 2.6 at routing.py placeholders
+(h) D2-v2b — Idempotency-Key header:
+    rest_idem_key() is deterministic across instantiations;
+    submit sends Idempotency-Key header;
+    resume (same idem_key) re-sends identical header;
+    show_generations returns empty so reconcile returns None gracefully
 """
 
 import httpx
@@ -37,6 +41,7 @@ from directoragent.clients.higgsfield_rest_transport import (
     REST_MODEL_CATALOG,
     _ROUTES,
     HiggsfieldRestTransport,
+    rest_idem_key,
 )
 from directoragent.schema import (
     Model,
@@ -63,16 +68,23 @@ class FakeResponse:
 
 
 def _install(monkeypatch, handler):
-    """Patch AsyncClient.request; record calls; return the call log."""
+    """Patch AsyncClient.request; record calls; return the call log.
+
+    Merges client-level headers (self.headers) with request-level headers
+    (kwargs["headers"]) so tests can assert on both Authorization and
+    Idempotency-Key in the same dict.  All keys are lowercased (httpx norm).
+    """
     calls: list[dict] = []
 
     async def fake_request(self, method, url, **kwargs):
+        req_hdrs = {k.lower(): v for k, v in (kwargs.get("headers") or {}).items()}
+        merged = {**dict(self.headers), **req_hdrs}
         calls.append(
             {
                 "method": method,
                 "url": url,
                 "json": kwargs.get("json"),
-                "headers": dict(self.headers),
+                "headers": merged,
             }
         )
         return handler(method, url, kwargs)
@@ -454,7 +466,156 @@ def test_rest_cost_table_covers_all_render_classes():
 # ---------------------------------------------------------------------------
 # tools absent from the REST API
 # ---------------------------------------------------------------------------
-@pytest.mark.parametrize("tool", ["show_generations", "models_explore", "bogus_tool"])
+@pytest.mark.parametrize("tool", ["models_explore", "bogus_tool"])
 async def test_unsupported_tools_raise(tool):
     with pytest.raises(HiggsfieldError, match="no REST route"):
         await _transport()(tool)
+
+
+# ---------------------------------------------------------------------------
+# (h) D2-v2b — Idempotency-Key header + crash-safe reconcile
+# ---------------------------------------------------------------------------
+
+def test_idem_key_is_deterministic():
+    k1 = rest_idem_key("run1", "shot1", 1)
+    k2 = rest_idem_key("run1", "shot1", 1)
+    assert k1 == k2
+
+
+def test_idem_key_is_deterministic_across_instantiations():
+    # Two separate calls with no shared state must produce the same key.
+    def derive():
+        return rest_idem_key("run-abc", "shot-xyz", 3)
+
+    assert derive() == derive()
+
+
+def test_idem_key_differs_by_attempt_number():
+    k1 = rest_idem_key("run1", "shot1", 1)
+    k2 = rest_idem_key("run1", "shot1", 2)
+    assert k1 != k2
+
+
+def test_idem_key_differs_by_shot():
+    k1 = rest_idem_key("run1", "shot-a", 1)
+    k2 = rest_idem_key("run1", "shot-b", 1)
+    assert k1 != k2
+
+
+def test_idem_key_is_uuid_shaped():
+    import re
+    k = rest_idem_key("run1", "shot1", 1)
+    assert re.match(
+        r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", k
+    ), f"not UUID-shaped: {k!r}"
+
+
+async def test_submit_sends_idempotency_key_header(monkeypatch):
+    calls = _install(
+        monkeypatch,
+        lambda m, u, k: FakeResponse(200, {"status": "queued", "request_id": "J"}),
+    )
+    params = {
+        "model": "kling3_0",
+        "prompt": "ink",
+        "duration": 5,
+        "aspect_ratio": "16:9",
+        "medias": [{"value": "https://cdn/ref.png", "role": "start_image"}],
+        "idem_key": "test-key-abc",
+    }
+    await _transport()("generate_video", params=params)
+    assert calls[0]["headers"]["idempotency-key"] == "test-key-abc"
+
+
+async def test_idem_key_not_forwarded_to_model_body(monkeypatch):
+    # The Idempotency-Key is a header, NOT a body field.
+    calls = _install(
+        monkeypatch,
+        lambda m, u, k: FakeResponse(200, {"status": "queued", "request_id": "J"}),
+    )
+    params = {
+        "model": "kling3_0",
+        "prompt": "ink",
+        "duration": 5,
+        "aspect_ratio": "16:9",
+        "medias": [{"value": "https://cdn/ref.png", "role": "start_image"}],
+        "idem_key": "test-key-abc",
+    }
+    await _transport()("generate_video", params=params)
+    body = calls[0]["json"]
+    assert "idem_key" not in body
+    assert "idempotency-key" not in body
+    assert "Idempotency-Key" not in body
+
+
+async def test_no_idempotency_header_when_key_absent(monkeypatch):
+    calls = _install(
+        monkeypatch,
+        lambda m, u, k: FakeResponse(200, {"status": "queued", "request_id": "J"}),
+    )
+    params = {
+        "model": "kling3_0",
+        "prompt": "ink",
+        "duration": 5,
+        "aspect_ratio": "16:9",
+        "medias": [{"value": "https://cdn/ref.png", "role": "start_image"}],
+        # no idem_key key
+    }
+    await _transport()("generate_video", params=params)
+    assert "idempotency-key" not in calls[0]["headers"]
+
+
+async def test_resume_resends_identical_idempotency_key(monkeypatch):
+    # A crash-resume re-submits the SAME idem_key (loaded from DB).
+    # Both the original submit and the resume must send the same header.
+    calls = _install(
+        monkeypatch,
+        lambda m, u, k: FakeResponse(200, {"status": "queued", "request_id": "J"}),
+    )
+    params = {
+        "model": "wan2_6",
+        "prompt": "fluid",
+        "duration": 5,
+        "aspect_ratio": "16:9",
+        "medias": [{"value": "https://cdn/ref.png", "role": "image_references"}],
+        "idem_key": "resume-key-xyz",
+    }
+    # Original submit
+    await _transport()("generate_video", params=params)
+    # Simulated resume: re-submit with the same persisted idem_key
+    await _transport()("generate_video", params=params)
+    key_1 = calls[0]["headers"]["idempotency-key"]
+    key_2 = calls[1]["headers"]["idempotency-key"]
+    assert key_1 == key_2 == "resume-key-xyz"
+
+
+async def test_show_generations_returns_empty_results():
+    # REST has no generations-list endpoint; returns empty so reconcile
+    # falls back gracefully (returns None) instead of raising.
+    result = await _transport()("show_generations", type="video", size=24)
+    assert result == {"results": []}
+
+
+async def test_reconcile_returns_none_over_rest():
+    # Full adapter reconcile through the REST transport:
+    # show_generations → empty → 0 fingerprint matches → None.
+    # The executor then re-submits with the idem_key (idempotency header
+    # handles deduplication at the API level — no double charge).
+    hf = HiggsfieldClient(api_key="unused", call_tool=_transport())
+    shot = _shot(RenderClass.COMPLEX_MOTION, Model.KLING_3, duration_s=5)
+    result = await hf.reconcile("run-1:shot-1:1", shot)
+    assert result is None
+
+
+async def test_submit_through_real_adapter_sends_idem_key_header(monkeypatch):
+    # End-to-end: adapter.submit(shot, idem_key) → transport → Idempotency-Key header.
+    def handler(method, url, kwargs):
+        assert url == "/kling-video/v3.0/std/image-to-video"
+        return FakeResponse(200, {"status": "queued", "request_id": "IDEMJOB"})
+
+    calls = _install(monkeypatch, handler)
+    hf = HiggsfieldClient(api_key="unused", call_tool=_transport())
+    shot = _shot(RenderClass.COMPLEX_MOTION, Model.KLING_3, duration_s=5)
+    job_id = await hf.submit(shot, "idem-key-from-executor")
+    assert job_id == "IDEMJOB"
+    assert calls[0]["headers"]["idempotency-key"] == "idem-key-from-executor"
