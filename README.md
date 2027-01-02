@@ -132,22 +132,21 @@ Wan 2.6 / 5s shot, quoted 13 credits by `get_cost` preflight, billed exactly
 13 credits, with the live response shapes captured and folded back into the
 adapter. Only works inside a Claude session.
 
-**(b) REST** — authenticated httpx against `platform.higgsfield.ai`
+**(b) REST** — authenticated httpx against `api.higgsfield.ai`
 (`Authorization: Key KEY_ID:KEY_SECRET`; set `HIGGSFIELD_KEY_ID` +
 `HIGGSFIELD_KEY_SECRET`). Runs anywhere — this is the deployable path. The
 transport normalizes REST's flat response envelope to the MCP shapes so the
 adapter never knows which transport it is on.
 
-> **Current status:** REST is wired to the **confirmed Cloud API contract**
-> (D2): submit is `POST /{model_id}`, e.g. `higgsfield-ai/dop/standard`. Note
-> the REST Cloud API is a **different Higgsfield product** than the MCP
-> connector — it exposes the DoP/Soul catalog (separate credit pool), not
-> Seedance/Kling/Veo/Wan; one render_class (COMPLEX_MOTION → DoP Standard) is
-> mapped as the demonstration and the rest are a documented config step. The
-> REST API has **no cost endpoint**, so REST-mode plan-review shows **static
-> estimates, not live credits** (actual credits reconcile post-submit;
-> `nsfw`/`failed` refund). Stub-tested against the recorded contract shapes;
-> the first paid REST submit is deploy-time. See the deploy-gated table in
+> **Current status (D2-v2a/D2-v2b/D5/D5b):** All four render_classes are mapped
+> to dedicated REST models — Seedance 2.0 (FACE), Kling 3.0 Std
+> (COMPLEX_MOTION), Seedance 2.5 (WIDE_ENVIRONMENT), Wan 2.6
+> (ABSTRACT_FLUID) — via `POST /{endpoint_id}`. Idempotency-Key header wired
+> (D2-v2b); crash-recovery uses idempotent re-submit. Cost preflight is
+> `POST /estimate/{endpoint_id}` → `{"usd":"<str>"}` — **fail-closed** (D5b):
+> no static fallback; estimate failure raises `CostPreviewUnavailableError`.
+> Stub-tested against the recorded contract shapes; the first paid REST submit
+> is deploy-time. See the deploy-gated table in
 > [docs/TECHNICAL_DOCUMENTATION.md](docs/TECHNICAL_DOCUMENTATION.md) §11.
 
 ## Drift scoring
@@ -200,7 +199,7 @@ Mock mode never imports torch.
 | `ANTHROPIC_API_KEY` / `OPENAI_API_KEY` / `GOOGLE_API_KEY` | Key for whichever vision provider you use (read by the provider SDKs) |
 | `HIGGSFIELD_KEY_ID` | REST transport key id (`Authorization: Key KEY_ID:KEY_SECRET`) |
 | `HIGGSFIELD_KEY_SECRET` | REST transport key secret |
-| `HIGGSFIELD_BASE_URL` | REST base URL (default `https://platform.higgsfield.ai`) |
+| `HIGGSFIELD_BASE_URL` | REST base URL (default `https://api.higgsfield.ai`) |
 | `HIGGSFIELD_API_KEY` | Legacy/dead — auth is the OAuth connector in agent mode, `KEY_ID:KEY_SECRET` in REST mode |
 | `MOCK_MODE` | `true` = full offline pipeline (same as `--mock`) |
 | `MAX_COST_USD` | Budget ceiling checked before fan-out (credits in real mode; the name is a known misnomer) |
